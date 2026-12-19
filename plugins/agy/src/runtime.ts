@@ -14,14 +14,14 @@ export function fail(reason: string): never {
   throw new Failure(reason);
 }
 export const message = (e: unknown) => (e instanceof Failure ? e.message : "EXECUTION_FAILED");
-export type Mode = "read" | "strict-read" | "write";
-export function policy(mode: Mode) {
-  // Neither the terminal sandbox nor ACP approval hooks mediate all agy writes.
-  if (mode === "strict-read") fail("PROTECTION_UNAVAILABLE");
-}
-export const warning = "Read mode requests no edits. Existing agy grants may still allow writes.";
-export const guard =
-  "Read only. Do not create, edit, move or delete files, run state-changing commands, or send data to external services.\n";
+export const agentModes = ["default", "auto", "accept-edits", "plan"] as const;
+export const toolPermissions = ["strict", "request-review", "proceed-in-sandbox", "always-proceed"] as const;
+export type SessionOptions = {
+  agentMode: (typeof agentModes)[number];
+  toolPermission: (typeof toolPermissions)[number];
+};
+export const defaults = { agentMode: "auto", toolPermission: "request-review" } as const;
+export const warning = "No mode guarantees read-only access. Auto-approved actions bypass ACP permission requests.";
 
 // Pin both the target and the directory identity. A rename followed by a new
 // directory at the same path must not transfer permissions or session state.

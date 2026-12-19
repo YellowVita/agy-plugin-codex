@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { ROOT } from "./helpers.mjs";
 
 export async function connect(cwd, env = {}, roots, script = join(ROOT, "plugins/agy/dist/server.mjs")) {
+  if (env.AGY_BIN && !env.HOME) throw Error("Fake agy requires an isolated HOME");
   const client = new Client(
     { name: "integration", version: "1" },
     { capabilities: roots ? { roots: {} } : {} },

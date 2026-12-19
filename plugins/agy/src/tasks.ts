@@ -1,52 +1,47 @@
+import { Permissions } from "./permissions.js";
 import { randomUUID, createHash } from "node:crypto";
 import { Session, type Progress } from "./acp.js";
-import { Review, gitRoot, type Options } from "./reviews.js";
 import {
   directoryId,
   fail,
   message,
-  policy,
   shutdown,
   warning,
   type Authorize,
-  type Mode,
+  type SessionOptions,
 } from "./runtime.js";
 
 type State = "queued" | "starting" | "running" | "cancelling" | "cancelled" | "failed" | "succeeded";
 type Project = { cwd: string; identity: string };
-type Conversation = Project & { id: string; mode: Mode; session?: Session; busy: boolean; last: number };
-type Request = {
+type Conversation = Project & { id: string; options: SessionOptions; session?: Session; busy: boolean; last: number };
+type Request = SessionOptions & {
   cwd: string;
-  mode: Mode;
-  prompt?: string;
+  prompt: string;
   model?: string;
+  effort?: string;
   requestId?: string;
-  review?: Options;
   reply?: string;
 };
-type Receipt = {
+type Receipt = SessionOptions & {
   taskId: string;
-  sessionId?: string;
-  snapshotId?: string;
-  scope?: string;
-  head?: string | null;
+  sessionId: string;
+  model?: string;
+  effort?: string;
   warning?: string;
 };
 type Job = Progress &
   Project & {
     receipt: Receipt;
-    mode: Mode;
     state: State;
+    selected?: { model?: string; effort?: string };
     created: number;
     end?: number;
-    result?: unknown;
+    result?: string;
     error?: string;
     requestKey?: string;
     conversation?: Conversation;
-    review?: Review;
     abort: AbortController;
     prompt?: string;
-    model?: string;
     done: Promise<void>;
     finish: () => void;
     timer?: NodeJS.Timeout;
@@ -56,23 +51,26 @@ type Job = Progress &
 const MAX_ACTIVE = 2;
 const grace = 3000;
 const executionLimit = 600000;
-const summary = (j: Job) => ({
+const stateOf = (j: Job) =>
+  j.state === "running" && j.permissions.current ? "awaiting_permission" : j.state;
+const summary = (j: Job, details = true) => ({
   ...j.receipt,
-  state: j.state,
+  ...j.selected,
+  state: stateOf(j),
+  permission: details ? j.permissions.current : undefined,
+  approved: j.permissions.approved,
   elapsedMs: (j.end ?? Date.now()) - j.created,
   tool: j.tool,
-  denied: j.denied,
+  denied: j.permissions.denied,
   error: j.error,
-  changedDuringReview: j.changedDuringReview,
 });
 
 export class Tasks {
   private jobs = new Map<string, Job>();
   private sessions = new Map<string, Conversation>();
   private queue: Job[] = [];
-  private requests = new Map<string, { hash: string; result: Promise<Receipt> }>();
+  private requests = new Map<string, { hash: string; result: Receipt }>();
   private active = 0;
-  private preparing = new Set<Promise<Receipt>>();
   constructor(private auth: Authorize) {
     setInterval(() => this.prune(), 30000).unref();
   }
@@ -106,7 +104,8 @@ export class Tasks {
     if (!c && requestId) {
       for (const j of this.jobs.values()) {
         if (j.receipt.sessionId === id && j.requestKey === JSON.stringify([j.cwd, j.identity, requestId])) {
-          return this.start({ cwd: j.cwd, mode: j.mode, prompt, reply: id, requestId });
+          const { agentMode, toolPermission } = j.receipt;
+          return this.start({ cwd: j.cwd, agentMode, toolPermission, prompt, reply: id, requestId });
         }
       }
     }
@@ -117,13 +116,12 @@ export class Tasks {
       if (!c.busy) this.drop(c);
       throw e;
     }
-    return this.start({ cwd: c.cwd, mode: c.mode, prompt, reply: id, requestId });
+    return this.start({ cwd: c.cwd, ...c.options, prompt, reply: id, requestId });
   }
   async start(input: Request) {
     this.prune();
     const cwd = await this.auth(input.cwd);
     if (cwd !== input.cwd) fail("PROJECT_CHANGED");
-    policy(input.mode);
     const identity = directoryId(cwd);
     const key = input.requestId && JSON.stringify([cwd, identity, input.requestId]);
     if (!key) return this.register(input, identity);
@@ -133,53 +131,38 @@ export class Tasks {
       if (hash !== prev.hash) fail("REQUEST_CONFLICT");
       return prev.result;
     }
-    const result = this.register(input, identity, key).catch((e) => {
-      this.requests.delete(key);
-      throw e;
-    });
+    const result = this.register(input, identity, key);
     this.requests.set(key, { hash, result });
     return result;
   }
   private register(input: Request, identity: string, requestKey?: string) {
-    const pending = this.prepare(input, identity, requestKey);
-    this.preparing.add(pending);
-    const forget = () => this.preparing.delete(pending);
-    pending.then(forget, forget);
-    return pending;
-  }
-  private async prepare(input: Request, identity: string, requestKey?: string): Promise<Receipt> {
-    if (this.queue.length + this.preparing.size >= 16) fail("QUEUE_FULL");
+    if (this.queue.length >= 16) fail("QUEUE_FULL");
     if (shutdown.signal.aborted) fail("CANCELLED");
-    const { cwd, prompt, model, mode } = input;
-    const receipt: Receipt = { taskId: randomUUID(), warning: mode === "read" ? warning : undefined };
+    const { cwd, prompt, model, agentMode, toolPermission } = input;
     let conversation: Conversation | undefined;
-    let review: Review | undefined;
-    if (input.review) {
-      review = new Review(cwd, input.review);
-      try {
-        const snap = await review.prepare();
-        if (shutdown.signal.aborted) fail("CANCELLED");
-        Object.assign(receipt, { snapshotId: snap.snapshotId, scope: snap.target.label, head: snap.head });
-      } catch (e) {
-        await review.clean();
-        throw e;
+    if (input.reply) {
+      conversation = this.sessions.get(input.reply);
+      if (!conversation || conversation.session?.closed) fail("SESSION_UNAVAILABLE");
+      if (conversation.busy) fail("SESSION_BUSY");
+      if (conversation.identity !== identity) {
+        this.drop(conversation);
+        fail("PROJECT_CHANGED");
       }
     } else {
-      if (input.reply) {
-        conversation = this.sessions.get(input.reply);
-        if (!conversation || conversation.session?.closed) fail("SESSION_UNAVAILABLE");
-        if (conversation.busy) fail("SESSION_BUSY");
-        if (conversation.identity !== identity) {
-          this.drop(conversation);
-          fail("PROJECT_CHANGED");
-        }
-      } else {
-        conversation = { cwd, identity, mode, busy: false, id: randomUUID(), last: Date.now() };
-        this.sessions.set(conversation.id, conversation);
-      }
-      conversation.busy = true;
-      receipt.sessionId = conversation.id;
+      conversation = {
+        cwd, identity, options: { agentMode, toolPermission }, busy: false, id: randomUUID(), last: Date.now(),
+      };
+      this.sessions.set(conversation.id, conversation);
     }
+    conversation.busy = true;
+    const receipt: Receipt = {
+      taskId: randomUUID(),
+      sessionId: conversation.id,
+      ...conversation.options,
+      model: conversation.session?.model ?? model,
+      effort: conversation.session?.effort ?? input.effort,
+      warning,
+    };
     let finish!: () => void;
     const done = new Promise<void>((resolve) => {
       finish = resolve;
@@ -187,19 +170,16 @@ export class Tasks {
     const job: Job = {
       receipt,
       identity,
-      mode,
       cwd,
       conversation,
-      review,
       requestKey,
       prompt,
-      model,
       state: "queued",
       created: Date.now(),
       done,
       finish,
       abort: new AbortController(),
-      denied: 0,
+      permissions: new Permissions(),
       bytes: 0,
     };
     this.jobs.set(receipt.taskId, job);
@@ -219,41 +199,30 @@ export class Tasks {
   }
   private async execute(j: Job) {
     j.state = "starting";
-    const c = j.conversation,
+    const c = j.conversation!,
       signal = j.abort.signal;
     const deadline = setTimeout(() => this.stop(j, true), executionLimit);
     try {
       await this.verify(j);
       signal.throwIfAborted();
-      if (c) {
-        if (!c.session) {
-          c.session = new Session(c.cwd, c.mode);
-          await c.session.open(j.model);
-        }
-        await this.verify(c);
-        signal.throwIfAborted();
-        j.state = "running";
-        j.result = await c.session.prompt(j.prompt!, j);
-      } else {
-        if ((await gitRoot(j.cwd, this.auth)) !== j.cwd) fail("PROJECT_CHANGED");
-        signal.throwIfAborted();
-        j.state = "running";
-        j.result = await j.review!.execute(signal, j, () => this.verify(j));
+      if (!c.session) {
+        c.session = new Session(c.cwd, c.options);
+        await c.session.open(j.receipt.model, j.receipt.effort);
+        j.selected = { model: c.session.model, effort: c.session.effort };
       }
+      await this.verify(c);
+      signal.throwIfAborted();
+      j.state = "running";
+      j.result = await c.session.prompt(j.prompt!, j);
     } catch (e) {
       j.error = message(e);
     } finally {
       clearTimeout(deadline);
       clearTimeout(j.timer);
-      await this.complete(j);
+      this.complete(j);
     }
   }
-  private async complete(j: Job) {
-    try {
-      await j.review?.clean();
-    } catch {
-      j.error = "CLEANUP_FAILED";
-    }
+  private complete(j: Job) {
     const cancelled = j.abort.signal.aborted;
     if (cancelled) {
       j.result = undefined;
@@ -269,9 +238,9 @@ export class Tasks {
     j.end = Date.now();
     j.bytes = Buffer.byteLength(JSON.stringify(j.result ?? null));
     j.prompt = undefined;
-    j.review = undefined;
     j.conversation = undefined;
     j.finish();
+    j.permissions.wake();
     this.prune();
   }
   private stop(j: Job, timeout = false) {
@@ -279,10 +248,11 @@ export class Tasks {
     const queued = j.state === "queued";
     j.state = "cancelling";
     j.timeout = timeout;
+    j.permissions.cancel();
     j.abort.abort();
     if (queued) {
       this.queue = this.queue.filter((item) => item !== j);
-      void this.complete(j);
+      this.complete(j);
     } else if (j.conversation?.session) {
       const session = j.conversation.session;
       session.cancel();
@@ -304,28 +274,37 @@ export class Tasks {
     this.stop(j);
     return { taskId: id, state: j.state };
   }
+  async permission(id: string, permissionId: string, decision: "allow_once" | "reject_once", signal: AbortSignal) {
+    const j = await this.get(id);
+    const session = j.conversation?.session;
+    if (j.state !== "running" || !session || session.closed) fail("PERMISSION_UNAVAILABLE");
+    if (signal.aborted) fail("CANCELLED");
+    j.permissions.decide(permissionId, decision);
+    return { taskId: id, permissionId, decision };
+  }
   async status(id: string) {
     return summary(await this.get(id));
   }
   async wait(id: string, ms: number, signal: AbortSignal) {
     const j = await this.get(id);
-    if (!j.end && ms && !signal.aborted)
+    if (!j.end && !j.permissions.current && ms && !signal.aborted)
       await new Promise<void>((resolve) => {
         const timer = setTimeout(wake, ms);
         function wake() {
+          j.permissions.waiters.delete(wake);
           clearTimeout(timer);
           signal.removeEventListener("abort", wake);
           resolve();
         }
         signal.addEventListener("abort", wake, { once: true });
-        void j.done.then(wake);
+        j.permissions.waiters.add(wake);
       });
     await this.verify(j);
     return { ...summary(j), result: j.end ? j.result : undefined };
   }
   async list(state?: string) {
     this.prune();
-    const jobs = [...this.jobs.values()].filter((j) => !state || j.state === state);
+    const jobs = [...this.jobs.values()].filter((j) => !state || stateOf(j) === state);
     const allowed = new Map<string, string>();
     for (const dir of new Set(jobs.map((j) => j.cwd))) {
       try {
@@ -334,13 +313,12 @@ export class Tasks {
         /* Revoked or missing projects are not listed. */
       }
     }
-    return jobs.filter((j) => allowed.get(j.cwd) === j.identity).map(summary);
+    return jobs.filter((j) => allowed.get(j.cwd) === j.identity).map((j) => summary(j, false));
   }
   async close() {
     shutdown.abort();
     for (const j of this.jobs.values()) this.stop(j);
     for (const c of this.sessions.values()) this.drop(c);
-    await Promise.allSettled([...this.preparing]);
     await Promise.all([...this.jobs.values()].map((j) => j.done));
   }
 }

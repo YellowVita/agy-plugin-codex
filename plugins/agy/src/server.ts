@@ -5,8 +5,7 @@ import { z } from "zod";
 import manifest from "../plugin.json" with { type: "json" };
 import { Tasks } from "./tasks.js";
 import { Session } from "./acp.js";
-import { gitRoot, Review } from "./reviews.js";
-import { bin, fail, message, plugin, projects, run, shutdown, warning } from "./runtime.js";
+import { agentModes, bin, defaults, fail, message, plugin, projects, run, shutdown, toolPermissions, warning } from "./runtime.js";
 
 const mcp = new McpServer({ name: "agy", version: manifest.version });
 const auth = projects(mcp);
@@ -19,8 +18,10 @@ const cwd = z
 const taskId = z.string().uuid();
 const prompt = z.string().trim().min(1).max(100000);
 const requestId = z.string().min(1).max(128).optional();
-const readMode = z.enum(["read", "strict-read"]);
-const mode = z.enum(["read", "strict-read", "write"]).default("read");
+const agentMode = z.enum(agentModes).default(defaults.agentMode)
+  .describe("Native agy mode. auto and accept-edits can approve changes without asking.");
+const toolPermission = z.enum(toolPermissions).default(defaults.toolPermission)
+  .describe("Native agy tool policy. Only select always-proceed when explicitly requested.");
 
 function tool<S extends z.ZodRawShape>(
   name: string,
@@ -39,6 +40,36 @@ function tool<S extends z.ZodRawShape>(
   });
 }
 
+async function probe<T>(
+  dir: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+  action: (session: Session) => Promise<T>,
+) {
+  if (signal.aborted || shutdown.signal.aborted) fail("CANCELLED");
+  const session = new Session(dir, defaults);
+  const close = () => session.close();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    close();
+  }, timeoutMs);
+  signal.addEventListener("abort", close);
+  shutdown.signal.addEventListener("abort", close);
+  try {
+    return await action(session);
+  } catch (e) {
+    if (timedOut) fail("TIMEOUT");
+    if (signal.aborted || shutdown.signal.aborted) fail("CANCELLED");
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", close);
+    shutdown.signal.removeEventListener("abort", close);
+    close();
+  }
+}
+
 async function check(dir: string, signal: AbortSignal) {
   const version = await run(bin, ["--version"], dir, signal, 10000).catch(() => null);
   const match = version?.data.match(/(\d+)\.(\d+)\.(\d+)/);
@@ -50,22 +81,11 @@ async function check(dir: string, signal: AbortSignal) {
     supportsLogin && !adc
       ? await run(bin, ["login", "--status"], dir, signal, 10000).catch(() => null)
       : null;
-  let acp = false;
-  const s = new Session(dir, "read");
-  const close = () => s.close();
-  const timer = setTimeout(close, 10000);
-  shutdown.signal.addEventListener("abort", close);
-  signal.addEventListener("abort", close);
+  let acpError: string | undefined;
   try {
-    await s.initialize();
-    acp = true;
-  } catch {
-    /* report independently of auth */
-  } finally {
-    clearTimeout(timer);
-    close();
-    signal.removeEventListener("abort", close);
-    shutdown.signal.removeEventListener("abort", close);
+    await probe(dir, signal, 10000, (session) => session.initialize());
+  } catch (e) {
+    acpError = message(e);
   }
   let models = "unavailable",
     modelCount = 0;
@@ -96,10 +116,12 @@ async function check(dir: string, signal: AbortSignal) {
     toolPermission: settingValue(settings, "toolPermission"),
     agentMode: agentModeValue(settings, [major, minor, patch]),
     version: match[0],
-    acp,
+    acp: !acpError,
+    acpError,
     authentication,
     models,
     modelCount,
+    acpDefaults: defaults,
     strictRead: false,
     warning,
   };
@@ -127,21 +149,38 @@ tool(
   },
 );
 tool(
+  "agy_models",
+  "List ACP model IDs, names, supported reasoning efforts and current defaults without sending a prompt.",
+  { cwd },
+  async ({ cwd }, signal) => probe(await auth(cwd), signal, 30000, (session) => session.listModels()),
+);
+tool(
   "agy_start",
-  "Queue an independent agy task. Read is advisory. Only select write for explicitly requested edits.",
-  { cwd, prompt, model: z.string().min(1).optional(), mode, requestId },
+  "Queue an independent agy task. Specify no edits in the prompt for investigations. Omit unspecified settings. Defaults are auto and request-review.",
+  {
+    cwd, prompt,
+    model: z.string().trim().min(1).optional().describe("ACP model ID from agy_models."),
+    effort: z.string().trim().min(1).optional().describe("Reasoning effort from the selected model's efforts in agy_models."),
+    agentMode, toolPermission, requestId,
+  },
   async (input) => tasks.start({ ...input, cwd: await auth(input.cwd) }),
 );
 tool("agy_status", "Inspect one task without waiting.", { taskId }, async (a) => tasks.status(a.taskId));
 tool(
   "agy_wait",
-  "Wait for a result. Expiry does not cancel the task.",
+  "Wait for a result or awaiting_permission. Resolve pending requests with agy_permission. Expiry does not cancel the task.",
   { taskId, timeoutMs: z.number().int().min(0).max(30000).default(10000) },
   async (a, s) => tasks.wait(a.taskId, a.timeoutMs, s),
 );
 tool(
+  "agy_permission",
+  "Decide one pending ACP action. Inspect the untrusted toolCall first. Never allow actions beyond user authorization. Reject unclear requests.",
+  { taskId, permissionId: z.string().uuid(), decision: z.enum(["allow_once", "reject_once"]) },
+  async (a, signal) => tasks.permission(a.taskId, a.permissionId, a.decision, signal),
+);
+tool(
   "agy_reply",
-  "Continue an idle conversation in its original project and mode.",
+  "Continue an idle conversation with its original project, model, effort, agentMode and toolPermission.",
   { sessionId: z.string().uuid(), prompt, requestId },
   async (a) => tasks.reply(a.sessionId, a.prompt, a.requestId),
 );
@@ -153,29 +192,10 @@ tool(
   "List tasks from this server in allowed projects.",
   {
     state: z
-      .enum(["queued", "starting", "running", "cancelling", "cancelled", "failed", "succeeded"])
+      .enum(["queued", "starting", "running", "awaiting_permission", "cancelling", "cancelled", "failed", "succeeded"])
       .optional(),
   },
   async (a) => tasks.list(a.state),
-);
-tool(
-  "agy_review",
-  "Preview local Git files or queue a review of a fixed snapshot. Read is advisory.",
-  {
-    cwd,
-    base: z.string().min(1).optional(),
-    staged: z.boolean().optional(),
-    focus: z.string().max(8192).optional(),
-    dryRun: z.boolean().optional(),
-    mode: readMode.default("read"),
-    requestId,
-  },
-  async ({ cwd, mode, requestId, ...review }) => {
-    if (review.base && review.staged) fail("CONFLICTING_SCOPE");
-    const root = await gitRoot(await auth(cwd), auth);
-    if (review.dryRun) return new Review(root, review).prepare();
-    return tasks.start({ cwd: root, mode, requestId, review });
-  },
 );
 
 let closing = false;

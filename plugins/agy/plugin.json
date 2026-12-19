@@ -1,12 +1,12 @@
 {
   "name": "agy",
-  "version": "0.2.2",
-  "description": "Delegate investigations, reviews, and explicitly requested edits to the Antigravity agy CLI from Codex.",
+  "version": "0.3.0",
+  "description": "Delegate tasks to Antigravity from Codex and continue the same conversation over ACP.",
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "Antigravity (agy)",
-        "shortDescription": "Antigravity에 작업을 요청하고 Codex에서 리뷰 결과를 검증합니다.",
+        "shortDescription": "Antigravity에 작업을 맡기고 같은 세션에서 후속 질문을 이어갑니다.",
         "category": "Coding",
         "defaultPrompt": [
           "agy 연결과 권한을 확인해 줘",

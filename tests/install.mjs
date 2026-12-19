@@ -2,25 +2,28 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdtempSync, rmSync, mkdirSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { ROOT } from "./helpers.mjs";
 import { connect } from "./client.mjs";
 
-const home = mkdtempSync(join(homedir(), ".agy smoke "));
+const home = mkdtempSync(join(tmpdir(), "agy smoke "));
 const cwd = join(home, "sample project");
 mkdirSync(cwd);
 const env = {
   ...process.env,
-  CODEX_HOME: home,
+  HOME: home,
+  USERPROFILE: home,
+  CODEX_HOME: join(home, ".codex"),
   AGY_BIN: join(ROOT, "tests/fake-acp.mjs"),
 };
 delete env.AGY_ALLOWED_ROOTS;
 delete env.AGY_PLUGIN_ROOT;
 const codex = (...args) => execFileSync("codex", args, { cwd, env, encoding: "utf8", timeout: 30000 });
 try {
+  mkdirSync(env.CODEX_HOME);
   codex("plugin", "marketplace", "add", ROOT);
   const { installedPath } = JSON.parse(codex("plugin", "add", "agy@yellowvita", "--json"));
   const app = spawn("codex", ["app-server"], { cwd, env, stdio: ["pipe", "pipe", "inherit"] });
@@ -45,37 +48,61 @@ try {
     const { data } = await request(2, "mcpServerStatus/list", {});
     const server = data.find((s) => s.name === "agy");
     assert.ok(server && !server.toolsError, server?.toolsError);
-    assert.equal(Object.keys(server.tools).length, 8);
+    assert.equal(Object.keys(server.tools).length, 9);
     const skills = await request(3, "skills/list", { cwds: [cwd] });
     assert.equal(
       skills.data.flatMap((d) => d.skills).filter((s) => s.enabled && s.name.startsWith("agy:")).length,
-      3,
+      2,
     );
     // Start two independent threads from one app-server, without a roots override.
     const projects = [join(home, "project A"), join(home, "project B")];
     const ids = [];
     let seq = 4;
-    for (const [index, project] of projects.entries()) {
+    for (const project of projects) {
       mkdirSync(project);
-      execFileSync("git", ["init", "-q"], { cwd: project });
-      writeFileSync(join(project, "sample-" + index), "fixture");
       const { thread } = await request(seq++, "thread/start", { cwd: project, ephemeral: true });
       ids.push(thread.id);
     }
-    async function preview(index, args = {}) {
+    async function invoke(index, tool, args) {
       const result = await request(seq++, "mcpServer/tool/call", {
         threadId: ids[index],
         server: "agy",
-        tool: "agy_review",
-        arguments: { dryRun: true, ...args },
+        tool,
+        arguments: args,
       });
       const text = result.content[0].text;
       if (result.isError) throw Error(text);
       return JSON.parse(text);
     }
+    const catalog = await invoke(0, "agy_models", {});
+    assert.deepEqual(catalog.models.find((m) => m.id === "other").efforts, ["medium", "max"]);
+    const { taskId } = await invoke(0, "agy_start", {
+      prompt: "permission", agentMode: "plan", toolPermission: "strict", model: "other", effort: "max",
+    });
+    const pending = await invoke(0, "agy_wait", { taskId });
+    assert.equal(pending.model, "other");
+    assert.equal(pending.effort, "max");
+    assert.equal(pending.agentMode, "plan");
+    assert.equal(pending.toolPermission, "strict");
+    assert.equal(pending.state, "awaiting_permission", pending.error);
+    await invoke(0, "agy_permission", {
+      taskId,
+      permissionId: pending.permission.permissionId,
+      decision: "reject_once",
+    });
+    const final = await invoke(0, "agy_wait", { taskId });
+    assert.equal(final.result, "no");
+    assert.equal(final.denied, 1);
     for (const i of [0, 1, 0]) {
-      assert.deepEqual((await preview(i)).files, ["sample-" + i]);
-      await assert.rejects(preview(i, { cwd: realpathSync(projects[1 - i]) }), /OUTSIDE_PROJECT/);
+      const job = await invoke(i, "agy_start", { prompt: "cwd" });
+      assert.equal(job.agentMode, "auto");
+      assert.equal(job.toolPermission, "request-review");
+      const result = await invoke(i, "agy_wait", { taskId: job.taskId });
+      assert.equal(result.result, realpathSync(projects[i]));
+      await assert.rejects(
+        invoke(i, "agy_start", { cwd: realpathSync(projects[1 - i]), prompt: "outside" }),
+        /OUTSIDE_PROJECT/,
+      );
     }
   } finally {
     app.kill();
@@ -84,7 +111,7 @@ try {
   }
   const { call, close } = await connect(
     cwd,
-    { AGY_BIN: env.AGY_BIN, RECORD: join(home, "record") },
+    { HOME: home, AGY_BIN: env.AGY_BIN, RECORD: join(home, "record") },
     undefined,
     join(installedPath, "dist/server.mjs"),
   );

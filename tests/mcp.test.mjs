@@ -1,11 +1,12 @@
 import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { connect } from "./client.mjs";
-import { ROOT, makeTempDir } from "./helpers.mjs";
+import { ROOT, makeTempDir, chooseModel } from "./helpers.mjs";
 
 async function setup(t, { noRoots = false } = {}) {
   const dir = makeTempDir("agy mcp ");
@@ -16,7 +17,7 @@ async function setup(t, { noRoots = false } = {}) {
   const record = path.join(dir, "calls");
   fs.writeFileSync(record, "");
   const calls = () => fs.readFileSync(record, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
-  const env = { RECORD: record, AGY_BIN: path.join(ROOT, "tests/fake-acp.mjs") };
+  const env = { HOME: dir, RECORD: record, AGY_BIN: path.join(ROOT, "tests/fake-acp.mjs") };
   const roots = noRoots ? undefined : [cwd];
   const open = () => connect(plugin, env, roots, path.join(plugin, "dist/server.mjs"));
   const conn = await open();
@@ -28,10 +29,8 @@ async function setup(t, { noRoots = false } = {}) {
   const start = (prompt, args) => call("start", { cwd, prompt, ...args });
   const wait = ({ taskId }, timeoutMs = 9000) => call("wait", { taskId, timeoutMs });
   const cancel = ({ taskId }) => call("cancel", { taskId });
-  const git = (...args) =>
-    execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.org", ...args], { cwd });
   const write = (name, data) => fs.writeFileSync(path.join(cwd, name), data);
-  return { ...conn, cwd, dir, roots, open, git, write, start, wait, cancel, calls };
+  return { ...conn, cwd, dir, roots, open, write, start, wait, cancel, calls };
 }
 async function until(fn) {
   for (let i = 0; i < 200; i++) {
@@ -41,12 +40,12 @@ async function until(fn) {
   assert.fail("condition timed out");
 }
 
-test("cached server exposes eight tools, diagnoses without roots and refuses unscoped tasks", async (t) => {
+test("cached server exposes nine tools, diagnoses without roots and refuses unscoped tasks", async (t) => {
   const { client, call, start, calls } = await setup(t, { noRoots: true });
   const tools = (await client.listTools()).tools;
   assert.deepEqual(
     tools.map((t) => t.name).sort(),
-    ["cancel", "check", "list", "reply", "review", "start", "status", "wait"].map((s) => "agy_" + s),
+    ["cancel", "check", "list", "models", "permission", "reply", "start", "status", "wait"].map((s) => "agy_" + s),
   );
   const result = await call("check");
   assert.equal(result.acp, true);
@@ -56,16 +55,16 @@ test("cached server exposes eight tools, diagnoses without roots and refuses uns
   assert.ok(!calls().some((c) => c.text));
 });
 
-test("rejects escaped roots, broader git roots and unverified strict tasks before prompting", async (t) => {
-  const { start, call, cwd, dir, git, roots, calls } = await setup(t);
-  git("init", "-q");
+test("rejects escaped roots, parent directories and obsolete or invalid settings before prompting", async (t) => {
+  const { start, call, cwd, dir, roots, calls } = await setup(t);
   fs.symlinkSync(dir, path.join(cwd, "outside"));
   await assert.rejects(start("no", { cwd: path.join(cwd, "outside") }), /OUTSIDE_PROJECT/);
-  await assert.rejects(start("no", { mode: "strict-read" }), /PROTECTION_UNAVAILABLE/);
-  await assert.rejects(call("review", { cwd, mode: "strict-read" }), /PROTECTION_UNAVAILABLE/);
+  await assert.rejects(start("no", { mode: "strict-read" }));
+  await assert.rejects(start("no", { agentMode: "write" }));
+  await assert.rejects(start("no", { toolPermission: "auto" }));
   roots[0] = path.join(cwd, "sub");
   fs.mkdirSync(roots[0]);
-  await assert.rejects(call("review", { cwd: roots[0] }), /OUTSIDE_PROJECT/);
+  await assert.rejects(call("start", { cwd, prompt: "outside" }), /OUTSIDE_PROJECT/);
   assert.deepEqual(calls(), []);
 });
 
@@ -84,6 +83,11 @@ test("two sessions, cancellation race, wait timeout, reply and request deduplica
   assert.equal((await cancel(a)).state, "cancelled");
   const input = { sessionId: other.sessionId, prompt: "permission", requestId: "next" };
   const later = await call("reply", input);
+  const pending = await wait(later);
+  assert.equal(pending.state, "awaiting_permission");
+  await call("permission", {
+    taskId: later.taskId, permissionId: pending.permission.permissionId, decision: "reject_once",
+  });
   const reply = await wait(later);
   assert.equal(reply.denied, 1);
   assert.equal(reply.result, "no");
@@ -92,44 +96,6 @@ test("two sessions, cancellation race, wait timeout, reply and request deduplica
   assert.deepEqual(await call("reply", input), later);
   await assert.rejects(call("reply", { ...input, requestId: "late" }), /SESSION_UNAVAILABLE/);
   assert.equal((await call("list", { state: "cancelled" })).length, 1);
-});
-
-test("snapshot remains fixed across queue delays, previews and bad schema never succeed as reviews", async (t) => {
-  const { cwd, call, git, write, calls, wait, cancel, start } = await setup(t);
-  git("init", "-qb", "main");
-  write("a", "base");
-  git("add", ".");
-  git("commit", "-qm", "initial");
-  write("a", "before");
-  write(".env", "hidden");
-  const preview = await call("review", { cwd, dryRun: true });
-  assert.deepEqual(preview.files, ["a"]);
-  assert.deepEqual(preview.omitted, [".env"]);
-  assert.deepEqual(calls(), []);
-  const a = await start("wait"),
-    b = await start("wait");
-  await until(() => calls().filter((c) => c.text === "wait").length === 2);
-  const review = await call("review", { cwd });
-  assert.equal((await wait(review, 0)).state, "queued");
-  const queued = await start("should not run");
-  await cancel(queued);
-  write("a", "after");
-  await cancel(a);
-  assert.equal((await wait(review)).error, "SNAPSHOT_CHANGED");
-  assert.ok(!calls().some((c) => c.diff || c.text === "should not run"));
-  await cancel(b);
-  const ok = await wait(await call("review", { cwd }));
-  assert.equal(ok.result.review.outcome, "no-issues");
-  const sent = calls().find((c) => c.diff);
-  assert.match(sent.diff, /after/);
-  assert.doesNotMatch(sent.diff, /hidden/);
-  assert.equal(fs.existsSync(sent.dir), false);
-  assert.equal((await wait(await call("review", { cwd, focus: "bad" }))).error, "INVALID_REVIEW_RESULT");
-  const slow = await call("review", { cwd, focus: "slow" });
-  await until(() => calls().filter((c) => c.diff).length === 3);
-  await cancel(slow);
-  assert.equal((await wait(slow)).state, "cancelled");
-  assert.equal(fs.existsSync(calls().at(-1).dir), false);
 });
 
 test("failed session, cancellation during startup, forced stop and restart invalidate old sessions", async (t) => {
@@ -174,48 +140,9 @@ test("failed session, cancellation during startup, forced stop and restart inval
   }
 });
 
-test("missing unrelated roots, detached pipes and staged review failures do not hide changes", async (t) => {
-  const { roots, git, write, cwd, call, wait } = await setup(t);
-  roots.push(path.join(cwd, "missing"));
-  git("init", "-q");
-  write("a", "first");
-  git("add", ".");
-  const review = (focus) => call("review", { cwd, staged: true, focus });
-  const failed = await wait(await review("mutate"));
-  assert.equal(failed.state, "failed");
-  assert.equal(failed.changedDuringReview, true);
-  const pipes = await wait(await review("pipes"), 3000);
-  assert.equal(pipes.state, "succeeded");
-});
-
-test("HEAD, index, and untracked changes invalidate queued snapshots", async (t) => {
-  const { cwd, git, write, start, call, cancel, wait, calls } = await setup(t);
-  git("init", "-qb", "main");
-  write("a", "base");
-  git("add", ".");
-  git("commit", "-qm", "init");
-  const a = await start("wait"),
-    b = await start("wait");
-  await until(() => calls().filter((c) => c.text === "wait").length === 2);
-  write("new", "v1");
-  const head = await call("review", { cwd });
-  git("commit", "--allow-empty", "-qm", "next");
-  const untracked = await call("review", { cwd });
-  write("new", "v2");
-  write("a", "staged");
-  git("add", "a");
-  const index = await call("review", { cwd, staged: true });
-  write("a", "updated");
-  git("add", "a");
-  await cancel(a);
-  for (const job of [head, untracked, index]) assert.equal((await wait(job)).error, "SNAPSHOT_CHANGED");
-  assert.ok(!calls().some((c) => c.diff));
-  await cancel(b);
-});
-
-test("write is explicit, concurrent replies fail and revoked roots hide results", async (t) => {
+test("explicit agent mode, concurrent replies fail and revoked roots hide results", async (t) => {
   const { roots, start, calls, call, wait } = await setup(t);
-  const job = await start("edit", { mode: "write" });
+  const job = await start("edit", { agentMode: "accept-edits" });
   assert.equal((await wait(job)).state, "succeeded");
   assert.ok(calls().some((c) => c.modeId === "accept-edits"));
   const follow = await call("reply", { sessionId: job.sessionId, prompt: "wait" });
@@ -229,7 +156,7 @@ test("automatic project roots default to the launch directory and stay within co
   const { cwd, dir } = await setup(t);
   const sub = path.join(cwd, "sub");
   fs.mkdirSync(sub);
-  const fake = { AGY_BIN: path.join(ROOT, "tests/fake-acp.mjs"), RECORD: path.join(dir, "record") };
+  const fake = { HOME: dir, AGY_BIN: path.join(ROOT, "tests/fake-acp.mjs"), RECORD: path.join(dir, "record") };
   const auto = await connect(cwd, fake);
   t.after(() => auto.close());
   const info = await auto.call("check");
@@ -253,8 +180,10 @@ test("automatic project roots default to the launch directory and stay within co
 });
 
 test("the filesystem root and home are never implicitly authorized", async (t) => {
-  for (const cwd of [path.parse(ROOT).root, process.env.HOME]) {
-    const c = await connect(cwd);
+  const home = makeTempDir("test-home-");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  for (const cwd of [path.parse(ROOT).root, home]) {
+    const c = await connect(cwd, { HOME: home });
     t.after(() => c.close());
     await assert.rejects(c.call("start", { prompt: "no" }), /NO_ROOTS/);
   }
@@ -266,7 +195,7 @@ test("configured and MCP roots cannot be redirected by replacing their path", as
     b = path.join(cwd, "other");
   fs.mkdirSync(a);
   fs.mkdirSync(b);
-  const env = { AGY_BIN: path.join(ROOT, "tests/fake-acp.mjs"), RECORD: path.join(dir, "record") };
+  const env = { HOME: dir, AGY_BIN: path.join(ROOT, "tests/fake-acp.mjs"), RECORD: path.join(dir, "record") };
   const local = await connect(cwd, { ...env, AGY_ALLOWED_ROOTS: a });
   const remote = await connect(cwd, env, [a]);
   t.after(() => Promise.all([local.close(), remote.close()]));
@@ -323,25 +252,261 @@ test("ACP parent exit frees a slot even if a descendant inherited stdout", async
   await cancel(stuck);
 });
 
-test("a project-local TMPDIR cannot add the snapshot to the working diff", async (t) => {
-  const { cwd, dir, git, write, calls } = await setup(t);
-  git("init", "-q");
-  write("a", "test");
-  const tmp = path.join(cwd, "tmp");
-  fs.mkdirSync(tmp);
-  const { call, close } = await connect(cwd, {
-    TMPDIR: tmp,
-    TEMP: tmp,
-    TMP: tmp,
-    AGY_BIN: path.join(ROOT, "tests/fake-acp.mjs"),
-    RECORD: path.join(dir, "calls"),
+test("one-shot permissions bind to task and project, and use isolated strict profiles", async (t) => {
+  const { start, wait, call, cancel, calls, roots, dir } = await setup(t);
+  const parent = path.join(dir, ".gemini", "antigravity-cli");
+  fs.mkdirSync(parent, { recursive: true });
+  const config = path.join(parent, "settings.json");
+  const original = JSON.stringify({ toolPermission: "always-proceed", agentMode: "auto" });
+  fs.writeFileSync(config, original);
+  const a = await start("permission", { agentMode: "default", toolPermission: "strict" });
+  const b = await start("permission", { agentMode: "default", toolPermission: "strict" });
+  const [one, two] = await Promise.all([wait(a), wait(b)]);
+  assert.equal(one.agentMode, "default");
+  assert.equal(two.toolPermission, "strict");
+  const profiles = calls().filter((c) => c.pid);
+  assert.equal(new Set(profiles.map((p) => p.profile)).size, 2);
+  assert.ok(profiles.every((p) => p.toolPermission === "strict" && p.agentMode === ""));
+  assert.equal(fs.readFileSync(config, "utf8"), original);
+  assert.equal((await call("list", { state: "awaiting_permission" })).length, 2);
+  assert.deepEqual((await call("status", { taskId: a.taskId })).permission, one.permission);
+  const args = { taskId: a.taskId, permissionId: one.permission.permissionId, decision: "allow_once" };
+  await assert.rejects(call("permission", { ...args, taskId: b.taskId }), /PERMISSION_UNAVAILABLE/);
+  await assert.rejects(call("permission", { ...args, decision: "allow_always" }));
+  await call("permission", args);
+  await assert.rejects(call("permission", args), /PERMISSION_UNAVAILABLE/);
+  const result = await wait(a);
+  assert.equal(result.result, "ok");
+  assert.equal(result.approved, 1);
+  const other = { ...args, taskId: b.taskId, permissionId: two.permission.permissionId };
+  const saved = roots.pop();
+  await assert.rejects(call("permission", other), /OUTSIDE_PROJECT/);
+  await cancel(b);
+  roots.push(saved);
+  await assert.rejects(call("permission", other), /PERMISSION_UNAVAILABLE/);
+  assert.equal((await wait(b)).state, "cancelled");
+  await until(() => profiles.some((p) => !fs.existsSync(p.profile)));
+  const persistent = await wait(await start("persistent"));
+  assert.equal(persistent.denied, 1);
+  assert.equal(persistent.result, "cancelled");
+});
+
+test("concurrent ACP permission calls require independent one-shot decisions", async (t) => {
+  const { start, wait, call } = await setup(t);
+  const job = await start("pair");
+  const first = await wait(job);
+  assert.equal(first.permission.toolCall.toolCallId, "first");
+  const args = { taskId: job.taskId, permissionId: first.permission.permissionId, decision: "allow_once" };
+  await call("permission", args);
+  const second = await wait(job);
+  assert.equal(second.permission.toolCall.toolCallId, "second");
+  await assert.rejects(call("permission", args), /PERMISSION_UNAVAILABLE/);
+  await call("permission", { ...args, permissionId: second.permission.permissionId, decision: "reject_once" });
+  const final = await wait(job);
+  assert.equal(final.result, "ok,no");
+  assert.equal(final.approved, 1);
+  assert.equal(final.denied, 1);
+  assert.equal(final.permission, undefined);
+});
+
+test("plain text tasks support follow-ups and queued cancellation without Git", async (t) => {
+  const { start, call, wait, cancel, calls } = await setup(t);
+  const a = await start("wait");
+  const b = await start("wait");
+  await until(() => calls().filter((c) => c.text === "wait").length === 2);
+  const skipped = await start("skip");
+  const job = await start("Check this code");
+  assert.equal((await wait(job, 0)).state, "queued");
+  await cancel(skipped);
+  assert.equal((await wait(skipped)).state, "cancelled");
+  await cancel(a);
+  assert.equal((await wait(job)).result, "Check this code 1");
+  const next = await call("reply", { sessionId: job.sessionId, prompt: "Explain the finding" });
+  assert.equal(next.sessionId, job.sessionId);
+  assert.equal((await wait(next)).result, "Explain the finding 2");
+  assert.ok(!calls().some((c) => c.text === "skip"));
+  await cancel(b);
+});
+
+test("native mode and permission presets are session-local and persist on replies", async (t) => {
+  const { start, wait, call, calls, write } = await setup(t);
+  const check = await call("check");
+  assert.deepEqual(check.acpDefaults, { agentMode: "auto", toolPermission: "request-review" });
+  for (const agentMode of ["default", "plan", "accept-edits", "auto"]) {
+    for (const toolPermission of ["strict", "request-review", "proceed-in-sandbox", "always-proceed"]) {
+      const options = { agentMode, toolPermission };
+      const requestId = agentMode + "-" + toolPermission;
+      const job = await start("exact prompt", { ...options, requestId });
+      assert.deepEqual(await start("exact prompt", { ...options, requestId }), job);
+      const result = await wait(job);
+      assert.equal(result.state, "succeeded", result.error);
+      const profile = calls().filter((c) => c.pid).at(-1);
+      assert.equal(profile.agentMode, agentMode === "default" ? "" : agentMode);
+      assert.equal(profile.toolPermission, toolPermission);
+      assert.equal(profile.sandbox, true);
+      const log = calls().filter((c) => c.sessionId === "session-" + profile.pid);
+      assert.equal(log.at(-1).prompt, "exact prompt");
+      assert.deepEqual(log.filter((c) => c.modeId).map((c) => c.modeId), agentMode === "default" ? [] : [agentMode]);
+      const reply = await call("reply", { sessionId: job.sessionId, prompt: "follow up" });
+      const final = await wait(reply);
+      assert.equal(final.result, "follow up 2");
+      for (const item of [job, result, reply, final]) {
+        assert.equal(item.agentMode, agentMode);
+        assert.equal(item.toolPermission, toolPermission);
+      }
+    }
+  }
+  await assert.rejects(start("exact prompt", { requestId: "auto-always-proceed" }), /REQUEST_CONFLICT/);
+  write("no-auto", "");
+  const unsupported = await start("not sent", { agentMode: "auto" });
+  assert.equal((await wait(unsupported)).error, "MODE_UNAVAILABLE");
+  assert.ok(!calls().some((c) => c.prompt === "not sent"));
+});
+
+test("agent mode and tool permission default independently and persist on replies", async (t) => {
+  const { start, wait, call, calls } = await setup(t);
+  for (const [input, agentMode, toolPermission] of [
+    [{}, "auto", "request-review"],
+    [{ agentMode: "plan" }, "plan", "request-review"],
+    [{ toolPermission: "strict" }, "auto", "strict"],
+  ]) {
+    const job = await start("first", input);
+    const result = await wait(job);
+    assert.equal(result.state, "succeeded");
+    const profile = calls().filter((entry) => entry.pid).at(-1);
+    const next = await call("reply", { sessionId: job.sessionId, prompt: "again" });
+    const final = await wait(next);
+    assert.equal(final.result, "again 2");
+    for (const item of [job, result, profile, next, final]) {
+      assert.equal(item.agentMode, agentMode);
+      assert.equal(item.toolPermission, toolPermission);
+    }
+  }
+});
+
+test("model discovery is isolated and reports model-specific efforts without a prompt", async (t) => {
+  const { cwd, call, calls, start, wait } = await setup(t);
+  const job = await start("first", { model: "other", effort: "max" });
+  assert.equal((await wait(job)).effort, "max");
+  const catalog = await call("models", { cwd });
+  assert.deepEqual(catalog, {
+    defaultModel: "m", defaultEffort: "high",
+    models: [
+      { id: "m", name: "m", efforts: ["low", "high"] },
+      { id: "other", name: "other", efforts: ["medium", "max"] },
+      { id: "fixed", name: "fixed", efforts: [] },
+    ],
   });
-  t.after(close);
-  const { taskId } = await call("review");
-  const result = await call("wait", { taskId });
-  assert.equal(result.state, "succeeded", result.error);
-  const sent = calls().find((c) => c.diff);
-  assert.doesNotMatch(sent.diff, /review\.diff/);
-  assert.equal(sent.dir.startsWith(cwd + path.sep), false);
-  assert.equal(fs.existsSync(sent.dir), false);
+  assert.equal(calls().filter((c) => c.prompt).length, 1);
+  const next = await call("reply", { sessionId: job.sessionId, prompt: "again" });
+  const final = await wait(next);
+  assert.equal(final.result, "again 2");
+  assert.equal(final.model, "other");
+  assert.equal(final.effort, "max");
+  assert.deepEqual(calls().filter((c) => c.configId).map((c) => c.value), ["other", "max", "other", "fixed"]);
+});
+
+test("effort follows model selection, defaults and unsupported values fail before prompting", async (t) => {
+  const { start, wait, calls, write } = await setup(t);
+  const first = await wait(await start("default"));
+  assert.equal(first.model, "m");
+  assert.equal(first.effort, "high");
+  const low = await wait(await start("low", { effort: "low" }));
+  assert.equal(low.effort, "low");
+  const other = await wait(await start("other", { model: "other" }));
+  assert.equal(other.effort, "medium");
+  const fixed = await wait(await start("fixed", { model: "fixed" }));
+  assert.equal(fixed.state, "succeeded");
+  assert.equal(fixed.effort, undefined);
+  for (const options of [{ effort: "max" }, { model: "fixed", effort: "low" }, { model: "other", effort: "high" }])
+    assert.equal((await wait(await start("skip", options))).error, "EFFORT_UNAVAILABLE");
+  assert.equal((await wait(await start("skip", { model: "missing" }))).error, "MODEL_UNAVAILABLE");
+  write("ignore-effort", "");
+  assert.equal((await wait(await start("skip", { effort: "low" }))).error, "EFFORT_UNAVAILABLE");
+  assert.ok(!calls().some((c) => c.prompt === "skip"));
+});
+
+test("aborting an MCP decision during root verification leaves permission pending", async (t) => {
+  const { start, wait, call, client, cwd } = await setup(t);
+  const job = await start("permission");
+  const { permission } = await wait(job);
+  const args = { taskId: job.taskId, permissionId: permission.permissionId, decision: "allow_once" };
+  const controller = new AbortController();
+  client.setRequestHandler(ListRootsRequestSchema, async () => {
+    if (!controller.signal.aborted) {
+      controller.abort();
+      await delay(100);
+    }
+    return { roots: [{ uri: pathToFileURL(cwd).href }] };
+  });
+  await assert.rejects(client.callTool(
+    { name: "agy_permission", arguments: args }, undefined, { signal: controller.signal },
+  ));
+  await delay(250);
+  const pending = await wait(job, 0);
+  assert.equal(pending.approved, 0);
+  assert.equal(pending.permission.permissionId, args.permissionId);
+  await call("permission", { ...args, decision: "reject_once" });
+  assert.equal((await wait(job)).result, "no");
+});
+
+test("withdrawn ACP permission is cancelled without removing the next request", async (t) => {
+  const { start, wait, write, call } = await setup(t);
+  write("withdraw-first", "");
+  const job = await start("pair");
+  let pending = await wait(job);
+  await until(async () => {
+    pending = await wait(job, 0);
+    return pending.permission?.toolCall.toolCallId === "second";
+  });
+  await call("permission", {
+    taskId: job.taskId, permissionId: pending.permission.permissionId, decision: "allow_once",
+  });
+  const final = await wait(job);
+  assert.equal(final.result, "cancelled,ok");
+  assert.equal(final.approved, 1);
+});
+
+test("one failed model probe leaves other efforts available", async (t) => {
+  const { cwd, call, write } = await setup(t);
+  write("reject-model", "");
+  const result = await call("models", { cwd });
+  assert.deepEqual(result.models.map((m) => m.efforts), [["low", "high"], null, []]);
+  assert.equal(result.models[1].error, "MODEL_UNAVAILABLE");
+});
+
+test("settings read failure is diagnosable before the first prompt", async (t) => {
+  const { dir, call, start, wait, calls } = await setup(t);
+  const parent = path.join(dir, ".gemini", "antigravity-cli");
+  fs.mkdirSync(parent, { recursive: true });
+  fs.writeFileSync(path.join(parent, "settings.json"), "{");
+  const info = await call("check");
+  assert.equal(info.acp, false);
+  assert.equal(info.acpError, "SETTINGS_UNREADABLE");
+  assert.equal((await wait(await start("skip"))).error, info.acpError);
+  assert.ok(!calls().some((c) => c.prompt));
+});
+
+test("unwritable profile is reported separately from authentication", {
+  skip: process.platform !== "linux",
+}, async (t) => {
+  const { dir, call, start, wait } = await setup(t);
+  fs.mkdirSync(path.join(dir, ".gemini"));
+  fs.symlinkSync("/sys", path.join(dir, ".gemini", "antigravity-cli"));
+  const info = await call("check");
+  assert.equal(info.authentication, "signed-in");
+  assert.equal(info.acp, false);
+  assert.equal(info.acpError, "PROFILE_UNWRITABLE");
+  assert.equal((await wait(await start("skip"))).error, info.acpError);
+});
+
+test("the live model check adapts to restricted catalogs", () => {
+  const catalog = { defaultModel: "base", defaultEffort: "high", models: [
+    { id: "fixed", efforts: [] }, { id: "unknown", efforts: null },
+  ] };
+  assert.equal(chooseModel(catalog), undefined);
+  catalog.models.push({ id: "base", efforts: ["high", "medium"] });
+  assert.deepEqual(chooseModel(catalog), { model: "base", effort: "medium" });
+  catalog.models.push({ id: "alt", efforts: ["max"] });
+  assert.deepEqual(chooseModel(catalog), { model: "alt", effort: "max" });
 });

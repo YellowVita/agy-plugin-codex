@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import path from "node:path";
 const args = process.argv.slice(2);
-const log = (msg) => fs.appendFileSync(process.env.RECORD, JSON.stringify(msg) + "\n");
+const log = (msg) => process.env.RECORD && fs.appendFileSync(process.env.RECORD, JSON.stringify(msg) + "\n");
 const send = (obj) => console.log(JSON.stringify({ jsonrpc: "2.0", ...obj }));
 const reply = (id, result) => send({ id, result });
 const sessionId = "session-" + process.pid;
@@ -16,13 +16,27 @@ else if (args[0] === "login") process.exit(0);
 else if (args.includes("models"))
   console.log(JSON.stringify({ status: "SUCCESS", command: { data: { models: [{}] } } }));
 else if (args[0] === "acp") {
-  log({ pid: process.pid });
+  const profile = path.join(process.env.HOME, ".gemini", "antigravity-cli", args[args.indexOf("--cli_dir_name") + 1]);
+  const { toolPermission, agentMode } = JSON.parse(fs.readFileSync(path.join(profile, "settings.json")));
+  log({ pid: process.pid, profile, toolPermission, agentMode, sandbox: args.includes("--sandbox") });
   const update = (update) => send({ method: "session/update", params: { sessionId, update } });
   const done = (text) => {
     update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "hidden" } });
     update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
     reply(pending, { stopReason: "end_turn" });
   };
+  let model = "m", effort = "high";
+  const config = () => {
+    const select = (id, currentValue, values) => ({
+      id, name: id, type: "select", currentValue, options: values.map((value) => ({ value, name: value })),
+    });
+    const levels = model === "m" ? ["low", "high"] : ["medium", "max"];
+    return [
+      select("model", model, ["m", "other", "fixed"]),
+      ...(model === "fixed" ? [] : [select("thought_level", effort, levels)]),
+    ];
+  };
+  const answers = [];
   for await (const line of createInterface({ input: process.stdin })) {
     const { method, id, params, result } = JSON.parse(line);
     if (method === "initialize") reply(id, { protocolVersion: 1, agentCapabilities: {}, authMethods: [] });
@@ -30,11 +44,14 @@ else if (args[0] === "acp") {
       if (fs.existsSync("stall-open")) continue;
       reply(id, {
         sessionId,
+        configOptions: config(),
         modes: {
           currentModeId: "default",
           availableModes: [
             { id: "default", name: "Default" },
             { id: "accept-edits", name: "Edit" },
+            { id: "plan", name: "Plan" },
+            ...(fs.existsSync("no-auto") ? [] : [{ id: "auto", name: "Auto" }]),
           ],
         },
       });
@@ -43,11 +60,29 @@ else if (args[0] === "acp") {
       log(params);
       reply(id, {});
     }
+    if (method === "session/set_config_option") {
+      log(params);
+      if (params.configId === "model") {
+        if (params.value === "other" && fs.existsSync("stall-model")) continue;
+        if (params.value === "other" && fs.existsSync("reject-model")) {
+          send({ id, error: { code: -32602, message: "unavailable" } });
+          continue;
+        }
+        model = params.value;
+        effort = model === "m" ? "high" : "medium";
+      } else if (!fs.existsSync("ignore-effort")) effort = params.value;
+      reply(id, { configOptions: config() });
+    }
     if (method === "session/prompt") {
-      const text = params.prompt[0].text.split("\n").at(-1);
-      log({ text, sessionId });
+      const prompt = params.prompt[0].text;
+      const text = prompt.split("\n").at(-1);
+      log({ text, sessionId, prompt });
       pending = id;
       turn++;
+      if (text === "cwd") {
+        done(process.cwd());
+        continue;
+      }
       if (text === "crash") process.exit(1);
       if (text === "orphan-pipe") {
         const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},5000)"], {
@@ -57,47 +92,29 @@ else if (args[0] === "acp") {
         child.unref();
         process.exit(1);
       }
-      if (text === "permission")
-        send({
+      if (["permission", "persistent", "pair"].includes(text)) {
+        for (const key of text === "pair" ? ["first", "second"] : ["permission"]) send({
           method: "session/request_permission",
-          id: "permission",
+          id: key,
           params: {
             sessionId,
-            toolCall: { toolCallId: "1", kind: "edit" },
+            toolCall: { toolCallId: key, kind: text === "pair" ? "read" : "edit" },
             options: [
-              { optionId: "ok", name: "Yes", kind: "allow_once" },
+              { optionId: "ok", name: "Yes", kind: text === "persistent" ? "allow_always" : "allow_once" },
               { optionId: "no", name: "No", kind: "reject_once" },
             ],
           },
         });
-      else if (text === "hang") ignore = true;
+        if (text === "pair" && fs.existsSync("withdraw-first"))
+          send({ method: "$/cancel_request", params: { requestId: "first" } });
+      } else if (text === "hang") ignore = true;
       else if (text !== "wait") done(text + " " + turn);
     }
-    if (id === "permission") done(result.outcome.optionId);
+    if (id === "first" || id === "second") {
+      answers.push(result.outcome.optionId ?? result.outcome.outcome);
+      if (answers.length === 2) done(answers.join(","));
+    }
+    if (id === "permission") done(result.outcome.optionId ?? "cancelled");
     if (method === "session/cancel" && !ignore) done("late success");
   }
-} else if (args.includes("--json-schema")) {
-  const dir = args[args.indexOf("--add-dir") + 1];
-  const diff = fs.readFileSync(path.join(dir, "review.diff"), "utf8");
-  log({ dir, diff });
-  if (args.at(-1).endsWith("mutate")) {
-    fs.writeFileSync("unexpected", "");
-    process.exit(3);
-  }
-  if (args.at(-1).endsWith("pipes")) {
-    const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},4000)"], {
-      detached: true,
-      stdio: ["ignore", "inherit", "inherit"],
-    });
-    child.unref();
-  }
-  if (args.at(-1).endsWith("slow")) setInterval(() => {}, 1000);
-  console.log(
-    JSON.stringify({
-      status: "SUCCESS",
-      structured_output: args.at(-1).endsWith("bad")
-        ? {}
-        : { outcome: "no-issues", overview: "fine", issues: [], unchecked: [] },
-    }),
-  );
 } else process.exit(2);
