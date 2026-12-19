@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "agy": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "--input-type=module",
+        "-e",
+        "import {join,isAbsolute} from 'node:path';\nimport {homedir} from 'node:os';\nimport {pathToFileURL} from 'node:url';\nimport {existsSync} from 'node:fs';\nconst home=process.env.CODEX_HOME||join(homedir(),'.codex');\nconst root=process.env.AGY_PLUGIN_ROOT||join(home,'plugins/cache/agy-local/agy/local');\nconst file=join(root,'dist/server.mjs');\nif(!isAbsolute(root)||!existsSync(file)) throw Error('agy bundle not found. Reinstall agy@agy-local or set AGY_PLUGIN_ROOT to the absolute plugin directory.');\nawait import(pathToFileURL(file).href);"
+      ],
+      "env_vars": [
+        "CODEX_HOME",
+        "AGY_PLUGIN_ROOT",
+        "AGY_ALLOWED_ROOTS",
+        "AGY_BIN",
+        "AGY_ADC_AUTH",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "GOOGLE_APPLICATION_CREDENTIALS"
+      ]
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "agy",
+  "version": "0.2.2",
+  "description": "Delegate investigations, reviews, and explicitly requested edits to the Antigravity agy CLI from Codex.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Antigravity (agy)",
+        "shortDescription": "Antigravity에 작업을 요청하고 Codex에서 리뷰 결과를 검증합니다.",
+        "category": "Coding",
+        "defaultPrompt": [
+          "agy 연결과 권한을 확인해 줘",
+          "agy로 현재 변경 사항을 리뷰해 줘",
+          "agy에 독립적인 의견을 요청해 줘"
+        ]
+      }
+    }
+  }
+}
