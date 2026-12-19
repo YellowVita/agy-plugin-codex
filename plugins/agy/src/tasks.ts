@@ -1,3 +1,4 @@
+import { createWatch } from "./watch.js";
 import { Permissions } from "./permissions.js";
 import { randomUUID, createHash } from "node:crypto";
 import { Session, type Progress } from "./acp.js";
@@ -23,6 +24,7 @@ type Request = SessionOptions & {
   reply?: string;
 };
 type Receipt = SessionOptions & {
+  watch?: NonNullable<ReturnType<typeof createWatch>>["info"];
   taskId: string;
   sessionId: string;
   model?: string;
@@ -31,6 +33,7 @@ type Receipt = SessionOptions & {
 };
 type Job = Progress &
   Project & {
+    watch?: ReturnType<typeof createWatch>;
     receipt: Receipt;
     state: State;
     selected?: { model?: string; effort?: string };
@@ -90,6 +93,7 @@ export class Tasks {
     ended.forEach((j, i) => {
       bytes += j.bytes;
       if (i >= 100 || bytes > 16 * 1024 * 1024 || now - j.end! > 1800000) {
+        j.watch?.close();
         this.jobs.delete(j.receipt.taskId);
         if (j.requestKey) this.requests.delete(j.requestKey);
       }
@@ -155,7 +159,9 @@ export class Tasks {
       this.sessions.set(conversation.id, conversation);
     }
     conversation.busy = true;
+    const watch = createWatch();
     const receipt: Receipt = {
+      watch: watch?.info,
       taskId: randomUUID(),
       sessionId: conversation.id,
       ...conversation.options,
@@ -168,6 +174,7 @@ export class Tasks {
       finish = resolve;
     });
     const job: Job = {
+      watch,
       receipt,
       identity,
       cwd,
@@ -179,7 +186,7 @@ export class Tasks {
       done,
       finish,
       abort: new AbortController(),
-      permissions: new Permissions(),
+      permissions: new Permissions((pending) => watch?.update(pending)),
       bytes: 0,
     };
     this.jobs.set(receipt.taskId, job);
@@ -239,6 +246,7 @@ export class Tasks {
     j.bytes = Buffer.byteLength(JSON.stringify(j.result ?? null));
     j.prompt = undefined;
     j.conversation = undefined;
+    j.watch?.finish();
     j.finish();
     j.permissions.wake();
     this.prune();
@@ -317,7 +325,10 @@ export class Tasks {
   }
   async close() {
     shutdown.abort();
-    for (const j of this.jobs.values()) this.stop(j);
+    for (const j of this.jobs.values()) {
+      j.watch?.close();
+      this.stop(j);
+    }
     for (const c of this.sessions.values()) this.drop(c);
     await Promise.all([...this.jobs.values()].map((j) => j.done));
   }

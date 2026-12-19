@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -509,4 +511,106 @@ test("the live model check adapts to restricted catalogs", () => {
   assert.deepEqual(chooseModel(catalog), { model: "base", effort: "medium" });
   catalog.models.push({ id: "alt", efforts: ["max"] });
   assert.deepEqual(chooseModel(catalog), { model: "alt", effort: "max" });
+});
+
+async function watchEvent({ watch }) {
+  const { stdout, stderr } = await promisify(execFile)(
+    process.execPath, [watch.script, watch.directory], { timeout: 6000 },
+  );
+  assert.equal(stderr, "");
+  assert.equal(stdout.trim(), "AGY_READY");
+}
+
+test("background watcher handles late subscriptions, permission queue, reply and failure", async (t) => {
+  const { start, call, wait } = await setup(t);
+  const job = await start("pair");
+  await wait(job);
+  for (const toolCallId of ["first", "second"]) {
+    await watchEvent(job);
+    const pending = await wait(job, 0);
+    assert.equal(pending.permission.toolCall.toolCallId, toolCallId);
+    await call("permission", {
+      taskId: job.taskId, permissionId: pending.permission.permissionId, decision: "reject_once",
+    });
+  }
+  await watchEvent(job);
+  assert.equal((await wait(job, 0)).result, "no,no");
+  const reply = await call("reply", { sessionId: job.sessionId, prompt: "crash" });
+  assert.notEqual(reply.watch.directory, job.watch.directory);
+  await watchEvent(reply);
+  assert.equal((await wait(reply, 0)).state, "failed");
+});
+
+test("a decision clears the signal while work continues", async (t) => {
+  const { start, call, wait, cancel } = await setup(t);
+  const job = await start("permission-wait");
+  await watchEvent(job);
+  const pending = await wait(job, 0);
+  assert.equal(pending.state, "awaiting_permission");
+  await call("permission", {
+    taskId: job.taskId, permissionId: pending.permission.permissionId, decision: "allow_once",
+  });
+  assert.deepEqual(fs.readdirSync(job.watch.directory), []);
+  assert.equal((await wait(job, 0)).state, "running");
+  await cancel(job);
+  await watchEvent(job);
+  assert.equal((await wait(job, 0)).state, "cancelled");
+});
+
+test("background watchers isolate concurrent jobs and release on cancellation or disconnect", async (t) => {
+  const { start, wait, cancel, close, calls } = await setup(t);
+  const a = await start("wait");
+  const b = await start("wait");
+  await until(() => calls().filter((c) => c.text === "wait").length === 2);
+  const event = watchEvent(a);
+  const disconnected = assert.rejects(watchEvent(b), /WATCH_UNAVAILABLE/);
+  await delay(300);
+  await cancel(a);
+  await event;
+  assert.equal((await wait(a, 0)).state, "cancelled");
+  assert.deepEqual(fs.readdirSync(b.watch.directory), []);
+  await close();
+  await disconnected;
+  for (const job of [a, b]) assert.ok(!fs.existsSync(job.watch.directory));
+});
+
+test("combined watcher wakes for a new permission while the first job keeps running", async (t) => {
+  const { start, calls, wait, cancel, call } = await setup(t);
+  const a = await start("wait");
+  const blocker = await start("wait");
+  await until(() => calls().filter((c) => c.text === "wait").length === 2);
+  const b = await start("permission");
+  const watchBoth = () => promisify(execFile)(process.execPath,
+    [a.watch.script, a.watch.directory, b.watch.directory], { timeout: 6000 });
+  const event = watchBoth();
+  await delay(300);
+  assert.equal((await wait(b, 0)).state, "queued");
+  await cancel(blocker);
+  assert.equal((await event).stdout.trim(), "AGY_READY 2");
+  assert.equal((await wait(a, 0)).state, "running");
+  const pending = await wait(b, 0);
+  assert.equal(pending.state, "awaiting_permission");
+  await call("permission", {
+    taskId: b.taskId, permissionId: pending.permission.permissionId, decision: "reject_once",
+  });
+  assert.equal((await watchBoth()).stdout.trim(), "AGY_READY 2");
+  assert.equal((await wait(b, 0)).state, "succeeded");
+  await cancel(a);
+  await wait(a);
+  assert.equal((await watchBoth()).stdout.trim(), "AGY_READY 1 2");
+});
+
+test("a watcher detects a killed MCP server and releases its empty signal directory", async (t) => {
+  const { start, calls, transport } = await setup(t);
+  const job = await start("wait");
+  const directory = job.watch.directory;
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  await until(() => calls().some((c) => c.text === "wait"));
+  const before = fs.statSync(directory).mtimeMs;
+  const exit = assert.rejects(promisify(execFile)(process.execPath,
+    [job.watch.script, directory], { timeout: 26000 }), { code: 1, stderr: "WATCH_UNAVAILABLE\n" });
+  await until(() => fs.statSync(directory).mtimeMs > before);
+  process.kill(transport.pid, "SIGKILL");
+  await exit;
+  assert.ok(!fs.existsSync(directory));
 });

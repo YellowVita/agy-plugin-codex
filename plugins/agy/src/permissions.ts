@@ -15,6 +15,7 @@ type Pending = {
 
 // One queue per prompt. Only the head is exposed, even if ACP sends parallel calls.
 export class Permissions {
+  constructor(private onChange: (pending: boolean) => void) {}
   private queue: Pending[] = [];
   readonly waiters = new Set<() => void>();
   denied = 0;
@@ -56,6 +57,7 @@ export class Permissions {
           signal.removeEventListener("abort", withdraw);
           clearTimeout(timer);
           this.queue.splice(index, 1);
+          this.onChange(this.queue.length > 0);
           if (decision === "allow_once") this.approved++;
           else this.denied++;
           const optionId = decision === "allow_once" ? allow : decision && reject;
@@ -63,6 +65,7 @@ export class Permissions {
         },
       };
       this.queue.push(entry);
+      this.onChange(true);
       signal.addEventListener("abort", withdraw, { once: true });
       this.wake();
     });

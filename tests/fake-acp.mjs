@@ -92,8 +92,8 @@ else if (args[0] === "acp") {
         child.unref();
         process.exit(1);
       }
-      if (["permission", "persistent", "pair"].includes(text)) {
-        for (const key of text === "pair" ? ["first", "second"] : ["permission"]) send({
+      if (["permission", "persistent", "pair", "permission-wait"].includes(text)) {
+        for (const key of text === "pair" ? ["first", "second"] : [text === "permission-wait" ? text : "permission"]) send({
           method: "session/request_permission",
           id: key,
           params: {

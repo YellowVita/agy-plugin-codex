@@ -156,7 +156,7 @@ tool(
 );
 tool(
   "agy_start",
-  "Queue an independent agy task. Specify no edits in the prompt for investigations. Omit unspecified settings. Defaults are auto and request-review.",
+  "Queue an independent agy task. Specify no edits in the prompt for investigations. Omit unspecified settings. Defaults are auto and request-review. Use returned watch paths for background waiting.",
   {
     cwd, prompt,
     model: z.string().trim().min(1).optional().describe("ACP model ID from agy_models."),
@@ -180,7 +180,7 @@ tool(
 );
 tool(
   "agy_reply",
-  "Continue an idle conversation with its original project, model, effort, agentMode and toolPermission.",
+  "Continue an idle conversation with its original project, model, effort, agentMode and toolPermission. Use returned watch paths for background waiting.",
   { sessionId: z.string().uuid(), prompt, requestId },
   async (a) => tasks.reply(a.sessionId, a.prompt, a.requestId),
 );

@@ -76,10 +76,16 @@ try {
     }
     const catalog = await invoke(0, "agy_models", {});
     assert.deepEqual(catalog.models.find((m) => m.id === "other").efforts, ["medium", "max"]);
-    const { taskId } = await invoke(0, "agy_start", {
+    const { taskId, watch } = await invoke(0, "agy_start", {
       prompt: "permission", agentMode: "plan", toolPermission: "strict", model: "other", effort: "max",
     });
-    const pending = await invoke(0, "agy_wait", { taskId });
+    assert.equal(watch.script, join(realpathSync(installedPath), "scripts/agy-watch.mjs"));
+    function waitForEvent() {
+      const output = execFileSync(process.execPath, [watch.script, watch.directory], { cwd, env, timeout: 8000 });
+      assert.equal(output.toString().trim(), "AGY_READY");
+    }
+    waitForEvent();
+    const pending = await invoke(0, "agy_wait", { taskId, timeoutMs: 0 });
     assert.equal(pending.model, "other");
     assert.equal(pending.effort, "max");
     assert.equal(pending.agentMode, "plan");
@@ -90,7 +96,8 @@ try {
       permissionId: pending.permission.permissionId,
       decision: "reject_once",
     });
-    const final = await invoke(0, "agy_wait", { taskId });
+    waitForEvent();
+    const final = await invoke(0, "agy_wait", { taskId, timeoutMs: 0 });
     assert.equal(final.result, "no");
     assert.equal(final.denied, 1);
     for (const i of [0, 1, 0]) {
