@@ -22,7 +22,7 @@ delete env.AGY_PLUGIN_ROOT;
 const codex = (...args) => execFileSync("codex", args, { cwd, env, encoding: "utf8", timeout: 30000 });
 try {
   codex("plugin", "marketplace", "add", ROOT);
-  const { installedPath } = JSON.parse(codex("plugin", "add", "agy@agy-local", "--json"));
+  const { installedPath } = JSON.parse(codex("plugin", "add", "agy@yellowvita", "--json"));
   const app = spawn("codex", ["app-server"], { cwd, env, stdio: ["pipe", "pipe", "inherit"] });
   const exited = once(app, "exit");
   const lines = createInterface({ input: app.stdout })[Symbol.asyncIterator]();

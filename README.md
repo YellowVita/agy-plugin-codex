@@ -6,13 +6,13 @@ Codex에서 agy에 조사를 맡기고 다른 일을 계속할 수 있습니다.
 
 Node.js 18.18 이상, Git, Antigravity CLI가 필요합니다. Linux에서 Codex CLI 0.178.0과 agy 1.6.1로 검증했습니다. 사용자 설치에는 npm 의존성 설치나 별도 데몬이 필요 없습니다.
 
-저장소를 복제하고 로컬 마켓플레이스에 등록합니다. 이미 복제했다면 저장소 루트에서 마지막 두 명령만 실행하세요.
+기존에 `agy-local`로 설치했다면 먼저 `codex plugin remove agy@agy-local`과 `codex plugin marketplace remove agy-local`을 차례로 실행하세요.
+
+GitHub에서 마켓플레이스를 등록하고 플러그인을 설치합니다.
 
 ```sh
-git clone https://github.com/YellowVita/agy-plugin-codex.git
-cd agy-plugin-codex
-codex plugin marketplace add "$PWD"
-codex plugin add agy@agy-local
+codex plugin marketplace add YellowVita/agy-plugin-codex
+codex plugin add agy@yellowvita
 ```
 
 작업할 프로젝트 폴더에서 평소처럼 `codex`를 실행하세요. 새 대화에서 `$agy:setup`으로 자동 인식한 프로젝트 경로를 확인할 수 있습니다. Git 리뷰를 하려면 저장소 최상위 폴더에서 시작하세요.
@@ -23,7 +23,7 @@ Codex가 대화별로 MCP 서버를 시작할 때 전달한 작업 디렉터리�
 
 - `AGY_ALLOWED_ROOTS`는 선택 사항입니다. 지정하면 자동 인식 범위와 겹치는 경로만 허용합니다. MCP 클라이언트가 제공하는 파일시스템 루트도 같은 방식으로 제한합니다. 여러 절대 경로는 Linux와 macOS에서 `:`, Windows에서 `;`로 구분합니다.
 - 허용 루트의 실제 경로나 디렉터리 식별자가 바뀌면 해당 루트를 더 이상 신뢰하지 않습니다. 홈 디렉터리, 파일시스템 최상위, 플러그인 설치 폴더는 자동 허용하지 않습니다. 이런 경우 명시적으로 허용한 루트와 요청의 절대 경로가 필요합니다. 상위 Git 저장소로 자동 확장하지 않습니다.
-- 서버 번들은 기본적으로 `$CODEX_HOME/plugins/cache/agy-local/agy/local/dist/server.mjs`에서 찾습니다. CODEX_HOME의 기본값은 `~/.codex`입니다. 다른 위치에 설치했다면 `AGY_PLUGIN_ROOT`에 `dist`를 포함하는 플러그인 폴더의 절대 경로를 지정하세요. 작업 폴더에서 번들을 검색하지 않습니다. agy 실행 파일이 PATH에 없으면 `AGY_BIN`에 절대 경로를 지정합니다.
+- 서버 번들은 기본적으로 `$CODEX_HOME/plugins/cache/yellowvita/agy/local/dist/server.mjs`에서 찾습니다. CODEX_HOME의 기본값은 `~/.codex`입니다. 다른 위치에 설치했다면 `AGY_PLUGIN_ROOT`에 `dist`를 포함하는 플러그인 폴더의 절대 경로를 지정하세요. 작업 폴더에서 번들을 검색하지 않습니다. agy 실행 파일이 PATH에 없으면 `AGY_BIN`에 절대 경로를 지정합니다.
 
 ## 대화 예시
 
@@ -76,11 +76,11 @@ npm run test:install
 
 `npm test`는 모의 agy와 임시 저장소를 사용합니다. `test:install`은 임시 CODEX_HOME에 설치해 Codex가 도구 8개와 스킬 3개를 인식하는지 검사합니다. 선택 사항인 `npm run test:live`는 빈 임시 폴더에서 **실제 agy 모델을 호출**하므로 계정 사용량이 발생할 수 있습니다.
 
-배포 시 `plugins/agy/dist/server.mjs`와 스크립트, 스키마를 함께 포함합니다. Codex 호환용 `.mcp.json`과 `mcp.json`은 동일하게 유지합니다. 변경 후 번들을 빌드하고 `codex plugin add agy@agy-local`로 설치 캐시를 갱신하고 새 대화에서 사용합니다. 기존 CLI는 `node plugins/agy/scripts/agy-task.mjs --help`로 확인할 수 있습니다.
+배포 시 `plugins/agy/dist/server.mjs`와 스크립트, 스키마를 함께 포함합니다. Codex 호환용 `.mcp.json`과 `mcp.json`은 동일하게 유지합니다. 로컬 변경을 직접 사용하려면 GitHub 등록 대신 저장소 루트에서 `codex plugin marketplace add "$PWD"`로 등록합니다. 변경 후 번들을 빌드하고 `codex plugin add agy@yellowvita`로 설치 캐시를 갱신하고 새 대화에서 사용합니다. 기존 CLI는 `node plugins/agy/scripts/agy-task.mjs --help`로 확인할 수 있습니다.
 
 ## 제거
 
 ```sh
-codex plugin remove agy@agy-local
-codex plugin marketplace remove agy-local
+codex plugin remove agy@yellowvita
+codex plugin marketplace remove yellowvita
 ```
