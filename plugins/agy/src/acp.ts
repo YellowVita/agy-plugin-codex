@@ -1,11 +1,11 @@
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { readSettings } from "../scripts/agy-output.mjs";
+import { readSettings, settingValue } from "../scripts/agy-output.mjs";
 import type { Permissions } from "./permissions.js";
 import { spawn } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import { ClientApp, ndJsonStream, PROTOCOL_VERSION, type ClientConnection, type SessionConfigOption } from "@agentclientprotocol/sdk";
-import { bin, detached, env, fail, kill, message, type SessionOptions } from "./runtime.js";
+import { bin, detached, drainAfterExit, env, fail, kill, message, type SessionOptions } from "./runtime.js";
 
 // MCP shutdown may exit before the child close event arrives.
 const profiles = new Set<string>();
@@ -42,10 +42,11 @@ export class Session {
   private current?: Progress;
   private output = "";
   private cancelling = false;
-  private overflow = false;
+  agentMode?: string;
+  toolPermission?: string;
   constructor(
     readonly cwd: string,
-    readonly options: SessionOptions,
+    options: SessionOptions,
   ) {
     // In agy 1.6.1 the top-level --settings flag does not govern ACP tools.
     const config = readSettings();
@@ -62,18 +63,20 @@ export class Session {
     const clean = () => removeProfile(dir);
     try {
       const { agentMode, toolPermission } = options;
-      const settings = {
-        ...config.settings,
-        toolPermission,
-        agentMode: agentMode === "default" ? "" : agentMode,
-      };
+      const settings = { ...config.settings };
+      if (toolPermission !== undefined) settings.toolPermission = toolPermission;
+      if (agentMode !== undefined) settings.agentMode = agentMode === "default" ? "" : agentMode;
+      // agy 1.6.1 session/new reports "default" even with a saved mode.
+      // Apply saved and explicit modes through ACP, leaving an unset mode alone.
+      if (typeof settings.agentMode === "string") this.agentMode = settings.agentMode || "default";
+      this.toolPermission = toolPermission ?? settingValue(config, "toolPermission");
       writeFileSync(join(dir, "settings.json"), JSON.stringify(settings), { mode: 0o600 });
     } catch {
       clean();
       fail("PROFILE_UNWRITABLE");
     }
     try {
-      const args = ["acp", "--sandbox", "--cli_dir_name", basename(dir)];
+      const args = ["acp", "--cli_dir_name", basename(dir)];
       this.child = spawn(bin, args, {
         cwd,
         env,
@@ -90,17 +93,7 @@ export class Session {
     child.stderr.resume();
     child.on("error", () => this.conn?.close());
     child.stdin.on("error", () => this.conn?.close());
-    child.once("exit", () => {
-      if (detached) kill(child);
-      // Drain the final protocol frames, but don't wait for an unrelated
-      // descendant holding inherited pipes to exit.
-      const drain = setTimeout(() => {
-        this.conn.close();
-        child.stdout.destroy();
-        child.stderr.destroy();
-      }, 1000);
-      child.once("close", () => clearTimeout(drain));
-    });
+    child.once("exit", () => drainAfterExit(child, () => this.conn.close()));
     const app = new ClientApp()
       .onRequest("session/request_permission", ({ params, signal }) => {
         if (!this.current || this.cancelling || this.closed || params.sessionId !== this.id)
@@ -112,10 +105,6 @@ export class Session {
         const u = params.update;
         if (u.sessionUpdate === "agent_message_chunk" && u.content.type === "text") {
           this.output += u.content.text;
-          if (this.output.length > 1024 * 1024) {
-            this.overflow = true;
-            this.close();
-          }
         } else if (u.sessionUpdate === "tool_call") this.current.tool = u.kind || "other";
       });
     const stream = ndJsonStream(
@@ -178,9 +167,10 @@ export class Session {
     const result = await this.create();
     const { sessionId } = result;
     const { agent } = this.conn;
-    const modeId = this.options.agentMode;
-    if (!result.modes?.availableModes.some((m) => m.id === modeId)) fail("MODE_UNAVAILABLE");
-    if (result.modes.currentModeId !== modeId) {
+    const modeId = this.agentMode;
+    this.agentMode ??= result.modes?.currentModeId;
+    if (modeId && result.modes?.currentModeId !== modeId) {
+      if (!result.modes?.availableModes.some((m) => m.id === modeId)) fail("MODE_UNAVAILABLE");
       try {
         await agent.request("session/set_mode", { sessionId, modeId });
       } catch {
@@ -223,9 +213,6 @@ export class Session {
       if (res.stopReason !== "end_turn") fail("ACP_STOP_" + res.stopReason);
       if (!this.output.trim()) fail(progress.permissions.denied ? "PERMISSION_DENIED" : "EMPTY_RESPONSE");
       return this.output;
-    } catch (e) {
-      if (this.overflow) fail("OUTPUT_LIMIT");
-      throw e;
     } finally {
       progress.permissions.cancel();
       this.current = undefined;
@@ -236,8 +223,9 @@ export class Session {
     this.cancelling = true;
     this.current?.permissions.cancel();
     if (this.current && this.id)
-      void this.conn.agent.notify("session/cancel", { sessionId: this.id }).catch(() => this.close());
-    else this.close();
+      void this.conn.agent.notify("session/cancel", { sessionId: this.id }).catch(() => {});
+    // A full stdin pipe can block notify indefinitely. Never wait for its write.
+    setImmediate(() => this.close());
   }
   close() {
     this.conn.close();

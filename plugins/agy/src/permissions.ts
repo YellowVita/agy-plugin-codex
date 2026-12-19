@@ -1,19 +1,27 @@
 import { randomUUID } from "node:crypto";
-import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
+import type { PermissionOptionKind, RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
 import { fail } from "./runtime.js";
 
-type Decision = "allow_once" | "reject_once";
-type Pending = {
-  view: {
-    permissionId: string;
-    expiresAt: number;
-    toolCall: RequestPermissionRequest["toolCall"];
-    choices: Decision[];
+export type Decision = PermissionOptionKind | "cancel";
+// Only pass the proposed action and selectable decisions across the MCP boundary.
+function permissionView({ toolCall, options }: RequestPermissionRequest) {
+  const { toolCallId, kind, title, name, rawInput } = toolCall;
+  const locations = toolCall.locations?.map(({ path, line }) => ({ path, line }));
+  const content = toolCall.content?.filter((item) => item.type === "diff")
+    .map(({ type, path, oldText, newText }) => ({ type, path, oldText, newText }));
+  return {
+    permissionId: randomUUID(),
+    toolCall: { toolCallId, kind, title, name, rawInput, locations, content },
+    options: options.map(({ optionId, name, kind }) => ({ optionId, name, kind })),
+    choices: options.map((o) => o.kind),
   };
-  settle: (decision?: Decision) => void;
+}
+
+type Pending = {
+  view: ReturnType<typeof permissionView>;
+  settle: (decision?: Decision, optionId?: string) => void;
 };
 
-// One queue per prompt. Only the head is exposed, even if ACP sends parallel calls.
 export class Permissions {
   constructor(private onChange: (pending: boolean) => void) {}
   private queue: Pending[] = [];
@@ -26,42 +34,29 @@ export class Permissions {
   wake() {
     for (const wake of this.waiters) wake();
   }
-  ask({ options, toolCall }: RequestPermissionRequest, signal: AbortSignal): Promise<RequestPermissionResponse> {
-    const unique = (kind: Decision) => {
-      const option = options.find((o) => o.kind === kind);
-      if (option && options.filter((o) => o.optionId === option.optionId).length === 1)
-        return option.optionId;
-    };
-    const allow = unique("allow_once");
-    const reject = unique("reject_once");
-    if (signal.aborted || !allow || this.queue.length >= 16 || Buffer.byteLength(JSON.stringify(toolCall)) > 32768) {
-      this.denied++;
-      return Promise.resolve({ outcome: { outcome: "cancelled" } });
-    }
-    // Keep the actionable inputs, not unrelated tool output or extension metadata.
-    const { toolCallId, kind, title, locations, rawInput, content } = toolCall;
+  ask(request: RequestPermissionRequest, signal: AbortSignal): Promise<RequestPermissionResponse> {
+    if (signal.aborted) return Promise.resolve({ outcome: { outcome: "cancelled" } });
+    const { options } = request;
     return new Promise((resolve) => {
-      const ttl = 120000;
       const withdraw = () => entry.settle();
-      const timer = setTimeout(() => entry.settle("reject_once"), ttl);
       const entry: Pending = {
-        view: {
-          permissionId: randomUUID(),
-          expiresAt: Date.now() + ttl,
-          toolCall: { toolCallId, kind, title, locations, rawInput, content },
-          choices: ["allow_once", "reject_once"],
-        },
-        settle: (decision) => {
+        view: permissionView(request),
+        settle: (decision = "cancel", optionId) => {
           const index = this.queue.indexOf(entry);
           if (index < 0) return;
+          const matches = options.filter((o) => o.kind === decision && (optionId === undefined || o.optionId === optionId));
+          const selected = matches[0];
+          if (decision !== "cancel" && (matches.length !== 1 ||
+              options.filter((o) => o.optionId === selected.optionId).length !== 1))
+            fail("PERMISSION_OPTION_UNAVAILABLE");
+          if (decision === "cancel" && optionId !== undefined) fail("PERMISSION_OPTION_UNAVAILABLE");
           signal.removeEventListener("abort", withdraw);
-          clearTimeout(timer);
           this.queue.splice(index, 1);
           this.onChange(this.queue.length > 0);
-          if (decision === "allow_once") this.approved++;
+          if (decision === "allow_once" || decision === "allow_always") this.approved++;
           else this.denied++;
-          const optionId = decision === "allow_once" ? allow : decision && reject;
-          resolve({ outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" } });
+          resolve({ outcome: decision === "cancel" ? { outcome: "cancelled" } :
+            { outcome: "selected", optionId: selected.optionId } });
         },
       };
       this.queue.push(entry);
@@ -70,11 +65,10 @@ export class Permissions {
       this.wake();
     });
   }
-  decide(id: string, decision: Decision) {
+  decide(id: string, decision: Decision, optionId?: string) {
     const next = this.queue[0];
-    if (!next || next.view.permissionId !== id || Date.now() >= next.view.expiresAt)
-      fail("PERMISSION_UNAVAILABLE");
-    next.settle(decision);
+    if (!next || next.view.permissionId !== id) fail("PERMISSION_UNAVAILABLE");
+    next.settle(decision, optionId);
   }
   cancel() {
     for (const entry of [...this.queue]) entry.settle();

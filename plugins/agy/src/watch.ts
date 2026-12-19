@@ -1,43 +1,58 @@
-import { lutimesSync, mkdirSync, mkdtempSync, rmdirSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { plugin } from "./runtime.js";
+import { plugin, shutdown } from "./runtime.js";
+
+// The sandbox can see files but not necessarily the server PID. Keep one
+// pipe open for the lifetime of this MCP server, shared by all its tasks.
+let root: string | undefined;
+const active = new Set<() => void>();
+function signalRoot() {
+  if (root) return root;
+  const dir = mkdtempSync(join(tmpdir(), "agy-signals-"));
+  const helper = spawn(process.execPath, [join(plugin, "scripts", "agy-watch-cleanup.mjs"), dir], {
+    stdio: ["pipe", "ignore", "ignore"],
+    windowsHide: true,
+  });
+  const lost = () => {
+    if (root !== dir) return;
+    root = undefined;
+    for (const close of active) close();
+    try { rmdirSync(dir); } catch { /* best effort */ }
+  };
+  helper.stdin.on("error", lost);
+  helper.on("error", lost);
+  helper.once("exit", lost);
+  root = dir;
+  return root;
+}
 
 // A level-triggered signal survives a late subscriber. Keep all content and
 // authority on the MCP connection. Never recursively delete a watch directory.
 export function createWatch() {
   let directory: string;
   try {
-    directory = mkdtempSync(join(tmpdir(), "agy-watch-"));
+    directory = mkdtempSync(join(signalRoot(), "agy-watch-"));
   } catch {
     return undefined;
   }
   const marker = join(directory, "ready");
   let ready = false;
   let closed = false;
-  // PID namespaces can differ between the MCP server and the terminal.
-  // Refresh only pending jobs. A completed marker stays valid until pruning.
-  const heartbeat = setInterval(() => {
-    try {
-      const now = new Date();
-      lutimesSync(directory, now, now);
-    } catch {
-      close();
-    }
-  }, 3000).unref();
   function close() {
     if (closed) return;
     closed = true;
-    clearInterval(heartbeat);
+    active.delete(close);
     try { rmdirSync(marker); } catch { /* absent or inaccessible */ }
     try { rmdirSync(directory); } catch { /* best effort */ }
+    if (shutdown.signal.aborted && !active.size && root) {
+      try { rmdirSync(root); } catch { /* cleanup helper may have exited */ }
+    }
   }
+  active.add(close);
   return {
     info: { script: join(plugin, "scripts", "agy-watch.mjs"), directory },
-    finish() {
-      clearInterval(heartbeat);
-      this.update(true);
-    },
     update(next: boolean) {
       if (closed || next === ready) return;
       try {

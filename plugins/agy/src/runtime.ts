@@ -17,10 +17,9 @@ export const message = (e: unknown) => (e instanceof Failure ? e.message : "EXEC
 export const agentModes = ["default", "auto", "accept-edits", "plan"] as const;
 export const toolPermissions = ["strict", "request-review", "proceed-in-sandbox", "always-proceed"] as const;
 export type SessionOptions = {
-  agentMode: (typeof agentModes)[number];
-  toolPermission: (typeof toolPermissions)[number];
+  agentMode?: string;
+  toolPermission?: string;
 };
-export const defaults = { agentMode: "auto", toolPermission: "request-review" } as const;
 export const warning = "No mode guarantees read-only access. Auto-approved actions bypass ACP permission requests.";
 
 // Pin both the target and the directory identity. A rename followed by a new
@@ -79,7 +78,7 @@ export function projects(mcp: McpServer) {
     const groups: string[][] = [];
     if (localRoots.length) groups.push(localRoots);
     if (mcp.server.getClientCapabilities()?.roots) {
-      const result = await mcp.server.listRoots({}, { timeout: 5000 }).catch(() => fail("ROOTS_UNAVAILABLE"));
+      const result = await mcp.server.listRoots({}).catch(() => fail("ROOTS_UNAVAILABLE"));
       groups.push(result.roots.filter((r) => r.uri.startsWith("file:")).map((r) => fileURLToPath(r.uri)));
     }
     // Observe additions/removals on every listRoots, but never retarget a
@@ -123,10 +122,23 @@ export function kill(child: ChildProcess, signal: NodeJS.Signals = "SIGKILL") {
   }
 }
 
+// Only after the worker exits: allow its last output through a full I/O
+// cycle, then release pipes even when an unrelated descendant holds them.
+export function drainAfterExit(child: ChildProcess, beforeClose?: () => void) {
+  if (detached) kill(child);
+  const { stdout, stderr } = child;
+  setImmediate(() => setImmediate(() => {
+    if (!stdout?.readableEnded) beforeClose?.();
+    child.stdin?.destroy();
+    stdout?.destroy();
+    stderr?.destroy();
+  }));
+}
+
 // No inherited Git overrides, shell interpolation, or child diagnostics on MCP stdout.
 export const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
 export const shutdown = new AbortController();
-export async function run(cmd: string, args: string[], cwd: string, signal?: AbortSignal, timeout = 30000) {
+export async function run(cmd: string, args: string[], cwd: string, signal?: AbortSignal) {
   if (signal?.aborted || shutdown.signal.aborted) fail("CANCELLED");
   const child = spawn(cmd, args, {
     cwd,
@@ -142,27 +154,17 @@ export async function run(cmd: string, args: string[], cwd: string, signal?: Abo
   });
   let data = "",
     error = "";
-  let drain: NodeJS.Timeout | undefined;
-  child.once("exit", () => {
-    if (detached) kill(child);
-    // A detached descendant can keep stdout/stderr open after its parent exits.
-    drain = setTimeout(() => {
-      child.stdout.destroy();
-      child.stderr.destroy();
-    }, 1000);
-  });
+  child.once("exit", () => drainAfterExit(child));
   const stop = (reason: string) => {
     error = reason;
     if (child.exitCode === null && !child.signalCode) kill(child);
   };
   const abort = () => stop("CANCELLED");
-  const timer = setTimeout(() => stop("TIMEOUT"), timeout);
   signal?.addEventListener("abort", abort, { once: true });
   shutdown.signal.addEventListener("abort", abort, { once: true });
   child.stdout.setEncoding("utf8").on("data", (chunk) => {
     if (error) return;
     data += chunk;
-    if (data.length > 4 * 1024 * 1024) stop("OUTPUT_LIMIT");
   });
   try {
     const code = await new Promise<number | null>((resolve) => {
@@ -174,8 +176,6 @@ export async function run(cmd: string, args: string[], cwd: string, signal?: Abo
     if (error) fail(error);
     return { code, data, network };
   } finally {
-    clearTimeout(timer);
-    clearTimeout(drain);
     signal?.removeEventListener("abort", abort);
     shutdown.signal.removeEventListener("abort", abort);
   }

@@ -75,7 +75,7 @@ test("two sessions, cancellation race, wait timeout, reply and request deduplica
   const [a, b] = await Promise.all([start("wait", { requestId: "x" }), start("wait", { requestId: "x" })]);
   assert.deepEqual(a, b);
   await assert.rejects(start("different", { requestId: "x" }), /REQUEST_CONFLICT/);
-  await assert.rejects(call("reply", { sessionId: a.sessionId, prompt: "more" }), /SESSION_BUSY/);
+  const queued = await call("reply", { sessionId: a.sessionId, prompt: "more" });
   await until(() => calls().some((c) => c.text === "wait"));
   assert.equal((await wait(a, 10)).state, "running");
   const other = await start("other", { model: "m" });
@@ -83,6 +83,7 @@ test("two sessions, cancellation race, wait timeout, reply and request deduplica
   await cancel(a);
   assert.equal((await wait(a)).state, "cancelled");
   assert.equal((await cancel(a)).state, "cancelled");
+  assert.equal((await wait(queued)).error, "SESSION_UNAVAILABLE");
   const input = { sessionId: other.sessionId, prompt: "permission", requestId: "next" };
   const later = await call("reply", input);
   const pending = await wait(later);
@@ -96,7 +97,8 @@ test("two sessions, cancellation race, wait timeout, reply and request deduplica
   assert.equal(calls().filter((c) => c.text === "wait").length, 1);
   for (const s of ["third", "fourth"]) await wait(await start(s));
   assert.deepEqual(await call("reply", input), later);
-  await assert.rejects(call("reply", { ...input, requestId: "late" }), /SESSION_UNAVAILABLE/);
+  const late = await call("reply", { ...input, requestId: "late", prompt: "still here" });
+  assert.equal((await wait(late)).result, "still here 3");
   assert.equal((await call("list", { state: "cancelled" })).length, 1);
 });
 
@@ -142,13 +144,14 @@ test("failed session, cancellation during startup, forced stop and restart inval
   }
 });
 
-test("explicit agent mode, concurrent replies fail and revoked roots hide results", async (t) => {
+test("explicit agent mode, concurrent replies queue and revoked roots hide results", async (t) => {
   const { roots, start, calls, call, wait } = await setup(t);
   const job = await start("edit", { agentMode: "accept-edits" });
   assert.equal((await wait(job)).state, "succeeded");
   assert.ok(calls().some((c) => c.modeId === "accept-edits"));
   const follow = await call("reply", { sessionId: job.sessionId, prompt: "wait" });
-  await assert.rejects(call("reply", { sessionId: job.sessionId, prompt: "again" }), /SESSION_BUSY/);
+  const queued = await call("reply", { sessionId: job.sessionId, prompt: "again" });
+  assert.equal((await wait(queued, 0)).state, "queued");
   roots.length = 0;
   await assert.rejects(wait(follow, 0), /OUTSIDE_PROJECT/);
   assert.deepEqual(await call("list"), []);
@@ -244,7 +247,7 @@ test("revoked jobs can be stopped without disclosing metadata or results", async
   assert.equal((await wait(job)).state, "cancelled");
 });
 
-test("ACP parent exit frees a slot even if a descendant inherited stdout", async (t) => {
+test("ACP parent exit ends the task even if a descendant inherited stdout", async (t) => {
   const { start, wait, cancel } = await setup(t);
   const stuck = await start("wait");
   const crash = await start("orphan-pipe");
@@ -252,6 +255,51 @@ test("ACP parent exit frees a slot even if a descendant inherited stdout", async
   assert.equal((await wait(crash, 2800)).state, "failed");
   assert.equal((await wait(next, 1500)).result, "next 1");
   await cancel(stuck);
+});
+
+test("a successful worker exit releases inherited pipes and drains final data", async (t) => {
+  const { start, wait, write, call } = await setup(t);
+  const missing = await start("orphan-pipe-zero");
+  assert.equal((await wait(missing, 2800)).state, "failed");
+  const final = await start("orphan-pipe-final");
+  assert.equal((await wait(final, 2800)).result, "final response");
+  write("diagnostic-orphan", "");
+  const before = Date.now();
+  assert.equal((await call("check")).version, "1.6.1");
+  assert.ok(Date.now() - before < 4500, "diagnostics waited for descendant");
+});
+
+test("cancellation interrupts a blocked ACP write", { skip: process.platform === "win32" }, async (t) => {
+  const { start, wait, call, cancel, calls } = await setup(t);
+  const first = await start("first");
+  assert.equal((await wait(first)).state, "succeeded");
+  const pid = calls().find((c) => c.pid).pid;
+  process.kill(pid, "SIGSTOP");
+  try {
+    const { sessionId } = first;
+    const job = await call("reply", { sessionId, prompt: "x".repeat(2000000) });
+    await until(async () => (await wait(job, 0)).state === "running");
+    const queued = await call("reply", { sessionId, prompt: "later" });
+    await cancel(job);
+    assert.equal((await wait(job, 2000)).state, "cancelled");
+    assert.equal((await wait(queued, 2000)).error, "SESSION_UNAVAILABLE");
+  } finally {
+    try { process.kill(pid, "SIGCONT"); } catch { /* already terminated */ }
+  }
+});
+
+test("approval views expose inputs and choices without ACP internals", async (t) => {
+  const { start, wait, call } = await setup(t);
+  const job = await start("permission");
+  const { permission } = await wait(job);
+  assert.deepEqual(permission.toolCall, {
+    toolCallId: "permission", kind: "edit", rawInput: { path: "file" },
+    locations: [{ path: "/file" }], content: [{ type: "diff", path: "/file", newText: "new" }],
+  });
+  assert.deepEqual(permission.options[0], { optionId: "ok", kind: "allow_once", name: "Yes" });
+  assert.equal(permission.sessionId, undefined);
+  assert.equal(permission._meta, undefined);
+  assert.deepEqual((await call("status", { taskId: job.taskId })).permission, permission);
 });
 
 test("one-shot permissions bind to task and project, and use isolated strict profiles", async (t) => {
@@ -288,9 +336,14 @@ test("one-shot permissions bind to task and project, and use isolated strict pro
   await assert.rejects(call("permission", other), /PERMISSION_UNAVAILABLE/);
   assert.equal((await wait(b)).state, "cancelled");
   await until(() => profiles.some((p) => !fs.existsSync(p.profile)));
-  const persistent = await wait(await start("persistent"));
-  assert.equal(persistent.denied, 1);
-  assert.equal(persistent.result, "cancelled");
+  const persistent = await start("persistent");
+  const { permission } = await wait(persistent);
+  assert.deepEqual(permission.choices, ["allow_always", "reject_once"]);
+  assert.equal(permission.expiresAt, undefined);
+  const decision = { taskId: persistent.taskId, permissionId: permission.permissionId };
+  await assert.rejects(call("permission", { ...decision, decision: "allow_once" }), /PERMISSION_OPTION_UNAVAILABLE/);
+  await call("permission", { ...decision, decision: "allow_always", optionId: "ok" });
+  assert.equal((await wait(persistent)).result, "ok");
 });
 
 test("concurrent ACP permission calls require independent one-shot decisions", async (t) => {
@@ -316,9 +369,10 @@ test("plain text tasks support follow-ups and queued cancellation without Git", 
   const a = await start("wait");
   const b = await start("wait");
   await until(() => calls().filter((c) => c.text === "wait").length === 2);
-  const skipped = await start("skip");
+  const skipped = await call("reply", { sessionId: a.sessionId, prompt: "skip" });
   const job = await start("Check this code");
-  assert.equal((await wait(job, 0)).state, "queued");
+  assert.equal((await wait(skipped, 0)).state, "queued");
+  assert.equal((await wait(job)).result, "Check this code 1");
   await cancel(skipped);
   assert.equal((await wait(skipped)).state, "cancelled");
   await cancel(a);
@@ -333,7 +387,7 @@ test("plain text tasks support follow-ups and queued cancellation without Git", 
 test("native mode and permission presets are session-local and persist on replies", async (t) => {
   const { start, wait, call, calls, write } = await setup(t);
   const check = await call("check");
-  assert.deepEqual(check.acpDefaults, { agentMode: "auto", toolPermission: "request-review" });
+  assert.equal(check.acpDefaults, undefined);
   for (const agentMode of ["default", "plan", "accept-edits", "auto"]) {
     for (const toolPermission of ["strict", "request-review", "proceed-in-sandbox", "always-proceed"]) {
       const options = { agentMode, toolPermission };
@@ -345,7 +399,7 @@ test("native mode and permission presets are session-local and persist on replie
       const profile = calls().filter((c) => c.pid).at(-1);
       assert.equal(profile.agentMode, agentMode === "default" ? "" : agentMode);
       assert.equal(profile.toolPermission, toolPermission);
-      assert.equal(profile.sandbox, true);
+      assert.equal(profile.sandbox, false);
       const log = calls().filter((c) => c.sessionId === "session-" + profile.pid);
       assert.equal(log.at(-1).prompt, "exact prompt");
       assert.deepEqual(log.filter((c) => c.modeId).map((c) => c.modeId), agentMode === "default" ? [] : [agentMode]);
@@ -366,11 +420,14 @@ test("native mode and permission presets are session-local and persist on replie
 });
 
 test("agent mode and tool permission default independently and persist on replies", async (t) => {
-  const { start, wait, call, calls } = await setup(t);
+  const { start, wait, call, calls, dir } = await setup(t);
+  const parent = path.join(dir, ".gemini", "antigravity-cli");
+  fs.mkdirSync(parent, { recursive: true });
+  fs.writeFileSync(path.join(parent, "settings.json"), JSON.stringify({ agentMode: "accept-edits", toolPermission: "always-proceed" }));
   for (const [input, agentMode, toolPermission] of [
-    [{}, "auto", "request-review"],
-    [{ agentMode: "plan" }, "plan", "request-review"],
-    [{ toolPermission: "strict" }, "auto", "strict"],
+    [{}, "accept-edits", "always-proceed"],
+    [{ agentMode: "plan" }, "plan", "always-proceed"],
+    [{ toolPermission: "strict" }, "accept-edits", "strict"],
   ]) {
     const job = await start("first", input);
     const result = await wait(job);
@@ -379,7 +436,8 @@ test("agent mode and tool permission default independently and persist on replie
     const next = await call("reply", { sessionId: job.sessionId, prompt: "again" });
     const final = await wait(next);
     assert.equal(final.result, "again 2");
-    for (const item of [job, result, profile, next, final]) {
+    assert.equal(calls().find((e) => e.sessionId === "session-" + profile.pid && e.modeId)?.modeId, agentMode);
+    for (const item of [result, profile, final]) {
       assert.equal(item.agentMode, agentMode);
       assert.equal(item.toolPermission, toolPermission);
     }
@@ -577,15 +635,15 @@ test("background watchers isolate concurrent jobs and release on cancellation or
 test("combined watcher wakes for a new permission while the first job keeps running", async (t) => {
   const { start, calls, wait, cancel, call } = await setup(t);
   const a = await start("wait");
-  const blocker = await start("wait");
-  await until(() => calls().filter((c) => c.text === "wait").length === 2);
-  const b = await start("permission");
+  const blocker = await start("permission");
+  const first = await wait(blocker);
+  const b = await call("reply", { sessionId: blocker.sessionId, prompt: "permission" });
   const watchBoth = () => promisify(execFile)(process.execPath,
     [a.watch.script, a.watch.directory, b.watch.directory], { timeout: 6000 });
   const event = watchBoth();
   await delay(300);
   assert.equal((await wait(b, 0)).state, "queued");
-  await cancel(blocker);
+  await call("permission", { taskId: blocker.taskId, permissionId: first.permission.permissionId, decision: "allow_once" });
   assert.equal((await event).stdout.trim(), "AGY_READY 2");
   assert.equal((await wait(a, 0)).state, "running");
   const pending = await wait(b, 0);
@@ -606,11 +664,46 @@ test("a watcher detects a killed MCP server and releases its empty signal direct
   const directory = job.watch.directory;
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   await until(() => calls().some((c) => c.text === "wait"));
-  const before = fs.statSync(directory).mtimeMs;
+
   const exit = assert.rejects(promisify(execFile)(process.execPath,
     [job.watch.script, directory], { timeout: 26000 }), { code: 1, stderr: "WATCH_UNAVAILABLE\n" });
-  await until(() => fs.statSync(directory).mtimeMs > before);
+  await delay(500);
   process.kill(transport.pid, "SIGKILL");
   await exit;
   assert.ok(!fs.existsSync(directory));
+});
+
+test("large requests, results and caller-specified waits preserve data", async (t) => {
+  const { start, wait, call } = await setup(t);
+  const prompt = "a".repeat(1100000);
+  const job = await start(prompt, { requestId: "b".repeat(256) });
+  const result = await wait(job, 2 ** 32);
+  assert.equal(result.state, "succeeded", result.error);
+  assert.equal(result.result.length, prompt.length + 2);
+  assert.ok(result.result === prompt + " 1");
+  assert.equal((await call("wait", { taskId: job.taskId })).result.length, result.result.length);
+});
+
+test("native permission payloads and queues are not capped", async (t) => {
+  const { start, call, wait } = await setup(t);
+  const { taskId } = await start("many-permissions");
+  for (let i = 0; i < 18; i++) {
+    const { permission } = await call("wait", { taskId });
+    assert.equal(permission.toolCall.toolCallId, String(i));
+    assert.equal(permission.toolCall.rawInput.text.length, 40000);
+    await call("permission", { taskId, permissionId: permission.permissionId, decision: "reject_once" });
+  }
+  assert.equal((await wait({ taskId })).result, Array(18).fill("no").join(","));
+});
+
+test("same-session follow-ups run in order without a queue cap", async (t) => {
+  const { start, call, wait } = await setup(t);
+  const first = await start("permission");
+  const { permission } = await wait(first);
+  const jobs = [];
+  for (let i = 0; i < 20; i++) {
+    jobs.push(await call("reply", { sessionId: first.sessionId, prompt: "next-" + i }));
+  }
+  await call("permission", { taskId: first.taskId, permissionId: permission.permissionId, decision: "cancel" });
+  for (const [i, job] of jobs.entries()) assert.equal((await wait(job)).result, "next-" + i + " " + (i + 2));
 });

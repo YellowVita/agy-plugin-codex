@@ -81,7 +81,9 @@ try {
     });
     assert.equal(watch.script, join(realpathSync(installedPath), "scripts/agy-watch.mjs"));
     function waitForEvent() {
-      const output = execFileSync(process.execPath, [watch.script, watch.directory], { cwd, env, timeout: 8000 });
+      const output = process.platform === "linux"
+        ? codex("sandbox", "--", process.execPath, watch.script, watch.directory)
+        : execFileSync(process.execPath, [watch.script, watch.directory], { cwd, env, timeout: 8000 });
       assert.equal(output.toString().trim(), "AGY_READY");
     }
     waitForEvent();
@@ -102,8 +104,8 @@ try {
     assert.equal(final.denied, 1);
     for (const i of [0, 1, 0]) {
       const job = await invoke(i, "agy_start", { prompt: "cwd" });
-      assert.equal(job.agentMode, "auto");
-      assert.equal(job.toolPermission, "request-review");
+      assert.equal(job.agentMode, undefined);
+      assert.equal(job.toolPermission, undefined);
       const result = await invoke(i, "agy_wait", { taskId: job.taskId });
       assert.equal(result.result, realpathSync(projects[i]));
       await assert.rejects(
@@ -116,7 +118,7 @@ try {
     await exited;
     clearTimeout(timer);
   }
-  const { call, close } = await connect(
+  const { call, close, transport } = await connect(
     cwd,
     { HOME: home, AGY_BIN: env.AGY_BIN, RECORD: join(home, "record") },
     undefined,
@@ -125,6 +127,28 @@ try {
   try {
     const { taskId } = await call("start", { prompt: "demo" });
     assert.equal((await call("wait", { taskId })).result, "demo 1");
+    if (process.platform === "linux") {
+      const { watch } = await call("start", { prompt: "wait" });
+      // Signal once the watcher has subscribed so early PID lookup failure
+      // cannot be mistaken for successful detection of the server exit.
+      const runner = `
+        import { pathToFileURL } from "node:url";
+        await import(pathToFileURL(process.argv[1]).href);
+        import { writeSync } from "node:fs";
+        if (!process.exitCode) writeSync(1, "subscribed\\n");
+      `;
+      const watcher = spawn("codex", ["sandbox", "--", process.execPath, "--input-type=module",
+        "-e", runner, watch.script, watch.directory], { cwd, env, timeout: 10000 });
+      const ended = once(watcher, "exit");
+      let errors = "";
+      watcher.stderr.on("data", (chunk) => { errors += chunk; });
+      const output = createInterface({ input: watcher.stdout })[Symbol.asyncIterator]();
+      assert.equal((await output.next()).value, "subscribed", errors);
+      process.kill(transport.pid, "SIGKILL");
+      const [code] = await ended;
+      assert.equal(code, 1, errors);
+      assert.match(errors, /WATCH_UNAVAILABLE/);
+    }
   } finally {
     await close();
   }

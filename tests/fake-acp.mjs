@@ -11,7 +11,18 @@ const sessionId = "session-" + process.pid;
 let turn = 0,
   pending,
   ignore = false;
-if (args[0] === "--version") console.log("1.6.1");
+function inheritPipes() {
+  const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},5000)"], {
+    detached: true,
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  child.unref();
+}
+
+if (args[0] === "--version") {
+  if (fs.existsSync("diagnostic-orphan")) inheritPipes();
+  console.log("1.6.1");
+}
 else if (args[0] === "login") process.exit(0);
 else if (args.includes("models"))
   console.log(JSON.stringify({ status: "SUCCESS", command: { data: { models: [{}] } } }));
@@ -84,23 +95,41 @@ else if (args[0] === "acp") {
         continue;
       }
       if (text === "crash") process.exit(1);
-      if (text === "orphan-pipe") {
-        const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},5000)"], {
-          detached: true,
-          stdio: ["ignore", "inherit", "inherit"],
-        });
-        child.unref();
-        process.exit(1);
+      if (text.startsWith("orphan-pipe")) {
+        inheritPipes();
+        if (text === "orphan-pipe-final") {
+          done("final response");
+          process.stdout.write("", () => process.exit(0));
+        } else process.exit(text === "orphan-pipe" ? 1 : 0);
+        continue;
       }
-      if (["permission", "persistent", "pair", "permission-wait"].includes(text)) {
+      if (text === "many-permissions") {
+        for (let i = 0; i < 18; i++) send({
+          method: "session/request_permission", id: "batch-" + i,
+          params: {
+            sessionId,
+            toolCall: { toolCallId: String(i), kind: "read", rawInput: { text: "a".repeat(40000) } },
+            options: [
+              { optionId: "yes", name: "Allow", kind: "allow_once" },
+              { optionId: "no", name: "Reject", kind: "reject_once" },
+            ],
+          },
+        });
+      } else if (["permission", "persistent", "pair", "permission-wait"].includes(text)) {
         for (const key of text === "pair" ? ["first", "second"] : [text === "permission-wait" ? text : "permission"]) send({
           method: "session/request_permission",
           id: key,
           params: {
             sessionId,
-            toolCall: { toolCallId: key, kind: text === "pair" ? "read" : "edit" },
+            _meta: { private: "hidden" },
+            toolCall: {
+              toolCallId: key, kind: text === "pair" ? "read" : "edit",
+              rawInput: { path: "file" }, rawOutput: "hidden", _meta: { private: "hidden" },
+              locations: [{ path: "/file", _meta: { private: "hidden" } }],
+              content: [{ type: "diff", path: "/file", newText: "new", _meta: { private: "hidden" } }],
+            },
             options: [
-              { optionId: "ok", name: "Yes", kind: text === "persistent" ? "allow_always" : "allow_once" },
+              { optionId: "ok", name: "Yes", _meta: { private: "hidden" }, kind: text === "persistent" ? "allow_always" : "allow_once" },
               { optionId: "no", name: "No", kind: "reject_once" },
             ],
           },
@@ -109,6 +138,10 @@ else if (args[0] === "acp") {
           send({ method: "$/cancel_request", params: { requestId: "first" } });
       } else if (text === "hang") ignore = true;
       else if (text !== "wait") done(text + " " + turn);
+    }
+    if (String(id).startsWith("batch-")) {
+      answers.push(result.outcome.optionId ?? "cancelled");
+      if (answers.length === 18) done(answers.join(","));
     }
     if (id === "first" || id === "second") {
       answers.push(result.outcome.optionId ?? result.outcome.outcome);
